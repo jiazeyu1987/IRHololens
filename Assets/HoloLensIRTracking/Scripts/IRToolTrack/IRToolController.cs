@@ -2,21 +2,18 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.ComponentModel;
 using UnityEngine;
-using UnityEngine.UIElements;
 
 namespace IRToolTrack
 {
     public class IRToolController : MonoBehaviour
     {
-        
         public string identifier;
         public GameObject[] spheres;
         public bool disableUntilDetection = false;
         public bool disableWhenTrackingLost = false;
         public float secondsLostUntilDisable = 3;
-        public float sphere_radius = 6.5f;
+        public float sphere_radius = 7.3f;
         public int max_occluded_spheres = 0;
         public float lowpass_factor_rotation = 0.3f;
         public float lowpass_factor_position = 0.6f;
@@ -28,38 +25,42 @@ namespace IRToolTrack
         private float lastSpotted = 0;
         private Vector3 targetPosition = Vector3.zero;
         private Quaternion targetRotation = Quaternion.identity;
-        private List<Vector3> positions = new List<Vector3>();
-        private List<Quaternion> rotations = new List<Quaternion>();
         private bool[] childAtIndexActive;
-        public int sphere_count
-        {
-            get { return spheres.Length; }
-        }
+        private float trackingStableDuration = 0.5f; // 需要连续多少秒才算稳定变化
+        private float trackingStateLastChangeTime = 0f;
+        private bool _stableTrackingState = false; // 过滤后的稳定状态
+
+        public bool StableTracking => _stableTrackingState;
+        // 🔹 当前是否正在被追踪（识别出位姿）
+        public bool isTracking { get; private set; } = false;
+
+        public int sphere_count => spheres.Length;
 
         public float[] sphere_positions
         {
-            get {
-                float[] coordinates = new float[sphere_count*3];
+            get
+            {
+                float[] coordinates = new float[sphere_count * 3];
                 int cur_coord = 0;
-                for (int i = 0; i< sphere_count; i++) {
-                    coordinates[cur_coord] = spheres[i].transform.localPosition.x;
-                    coordinates[cur_coord + 1] = spheres[i].transform.localPosition.y;
-                    coordinates[cur_coord + 2] = spheres[i].transform.localPosition.z;
-                    cur_coord += 3;
+                for (int i = 0; i < sphere_count; i++)
+                {
+                    coordinates[cur_coord++] = spheres[i].transform.localPosition.x;
+                    coordinates[cur_coord++] = spheres[i].transform.localPosition.y;
+                    coordinates[cur_coord++] = spheres[i].transform.localPosition.z;
                 }
                 return coordinates;
             }
         }
 
-
         void Start()
         {
             childAtIndexActive = new bool[transform.childCount];
             irToolTracking = FindObjectOfType<IRToolTracking>();
+
 #if !UNITY_EDITOR
             if (disableUntilDetection)
             {
-                for (int i = 0; i<transform.childCount; i++)
+                for (int i = 0; i < transform.childCount; i++)
                 {
                     var curChild = transform.GetChild(i).gameObject;
                     if (curChild.activeSelf)
@@ -71,12 +72,6 @@ namespace IRToolTrack
                 childrenActive = false;
             }
 #endif
-        }
-
-        bool LoadROMFile(string romFilePath)
-        {
-            var romFile = Resources.Load(romFilePath);
-            return false;
         }
 
         public enum Status
@@ -93,8 +88,7 @@ namespace IRToolTrack
                 Debug.Log("Tool tracking already started.");
                 return;
             }
-            //_listener.Start();
-            Debug.Log("Started tracking "+identifier);
+            Debug.Log("Started tracking " + identifier);
             _subStatus = Status.Active;
         }
 
@@ -102,10 +96,9 @@ namespace IRToolTrack
         {
             if (_subStatus == Status.Inactive)
             {
-                Debug.Log("Tracking of "+identifier+" already stopped.");
+                Debug.Log("Tracking of " + identifier + " already stopped.");
                 return;
             }
-            //_listener.Stop();
             Debug.Log("Stopped tracking " + identifier);
             _subStatus = Status.Inactive;
         }
@@ -114,9 +107,35 @@ namespace IRToolTrack
         {
             if (_subStatus == Status.Inactive)
                 return;
+
             Int64 trackingTimestamp = irToolTracking.GetTimestamp();
             float[] tool_transform = irToolTracking.GetToolTransform(identifier);
-            if (tool_transform != null && tool_transform[0]!= float.NaN && tool_transform[7]!=0 && lastUpdate<trackingTimestamp)
+
+            bool validTracking = tool_transform != null &&
+                                 !float.IsNaN(tool_transform[0]) &&
+                                 tool_transform.Length >= 8 &&
+                                 tool_transform[7] != 0 &&
+                                 lastUpdate < trackingTimestamp;
+
+            // 原始 tracking 状态赋值
+            isTracking = validTracking;
+
+            // 稳定 tracking 状态滤波逻辑
+            if (isTracking != _stableTrackingState)
+            {
+                if (Time.time - trackingStateLastChangeTime >= trackingStableDuration)
+                {
+                    _stableTrackingState = isTracking;
+                    trackingStateLastChangeTime = Time.time;
+                }
+            }
+            else
+            {
+                trackingStateLastChangeTime = Time.time;
+            }
+
+            // 若 tracking 有效，更新目标位姿 + 激活可见子物体
+            if (validTracking)
             {
                 if (!childrenActive)
                 {
@@ -131,34 +150,22 @@ namespace IRToolTrack
                     childrenActive = true;
                 }
 
-                Quaternion q = new Quaternion(tool_transform[3], tool_transform[4], tool_transform[5], tool_transform[6]);
-                targetRotation = q;
+                targetRotation = new Quaternion(tool_transform[3], tool_transform[4], tool_transform[5], tool_transform[6]);
                 targetPosition = new Vector3(tool_transform[0], tool_transform[1], tool_transform[2]);
                 lastSpotted = Time.time;
             }
-            else if (childrenActive && disableWhenTrackingLost && Time.time-lastSpotted>secondsLostUntilDisable)
-            {
-                for (int i = 0; i < transform.childCount; i++)
-                {
-                    transform.GetChild(i).gameObject.SetActive(false);
-                }
-                childrenActive = false;
-            }
-
-
-            /*
-            //Delay Positioning by one frame to maybe make it smoother
-            if (lastUpdate == trackingTimestamp)
-            {
-                transform.position = targetPosition;
-                //transform.rotation = Quaternion.Lerp(targetRotation, transform.rotation, 0);
-            }
             else
             {
-                transform.position = Vector3.Lerp(targetPosition, transform.position, 0.5f);
-                //transform.rotation = Quaternion.Lerp(targetRotation, transform.rotation, 0.5f);
+                if (childrenActive && disableWhenTrackingLost && Time.time - lastSpotted > secondsLostUntilDisable)
+                {
+                    for (int i = 0; i < transform.childCount; i++)
+                    {
+                        transform.GetChild(i).gameObject.SetActive(false);
+                    }
+                    childrenActive = false;
+                }
             }
-            */
+
             transform.position = targetPosition;
             transform.rotation = targetRotation;
             lastUpdate = trackingTimestamp;

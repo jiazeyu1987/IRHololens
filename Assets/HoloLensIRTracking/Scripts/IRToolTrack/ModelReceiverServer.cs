@@ -55,34 +55,47 @@ public class ModelReceiverServer : MonoBehaviour
 
     void Start()
     {
+        Debug.Log("🚀 ModelReceiverServer.Start() called");
+
         persistentRootPath = Application.persistentDataPath;
         UnityMainThreadDispatcher.Instance();
 
+        Debug.Log($"📂 Persistent data path: {persistentRootPath}");
+
         listenerThread = new Thread(ListenForConnection) { IsBackground = true };
         listenerThread.Start();
+        Debug.Log($"🔌 File listener thread started on port {port}");
 
         controlThread = new Thread(ListenForControl) { IsBackground = true };
         controlThread.Start();
+        Debug.Log($"🎮 Control listener thread started on port {controlPort}");
 
         heartbeatThread = new Thread(ListenForHeartbeat) { IsBackground = true };
         heartbeatThread.Start();
+        Debug.Log($"💓 Heartbeat listener thread started on port {heartbeatPort}");
 
          string ip = GetLocalIPAddress();
+        Debug.Log($"🌐 Local IP address: {ip}");
+
         GameObject IPMessage = GameObject.Find("IPMessage");
         var infoText = IPMessage?.GetComponent<TMP_Text>();
         if (infoText != null)
         {
             infoText.text = $"IP: {ip}";
         }
+
+        Debug.Log("✅ ModelReceiverServer initialized successfully!");
     }
 
     void ListenForConnection()
     {
         listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
+        Debug.Log($"📡 File server listening on port {port}");
         while (true)
         {
             TcpClient client = listener.AcceptTcpClient();
+            Debug.Log($"📨 New file connection from {client.Client.RemoteEndPoint}");
             ThreadPool.QueueUserWorkItem(HandleFileClient, client);
         }
     }
@@ -108,6 +121,8 @@ public class ModelReceiverServer : MonoBehaviour
                 string fileName = SanitizeFileName(Encoding.UTF8.GetString(nameBuffer));
                 string savePath = Path.Combine(persistentRootPath, fileName);
 
+                Debug.Log($"📥 Receiving file: {fileName} ({fileSize} bytes)");
+
                 using (FileStream fs = new(savePath, FileMode.Create))
                 {
                     byte[] buffer = new byte[4096];
@@ -121,8 +136,11 @@ public class ModelReceiverServer : MonoBehaviour
                     }
                 }
 
+                Debug.Log($"✅ File saved: {savePath}");
+
                 if (fileName.EndsWith(".obj"))
                 {
+                    Debug.Log($"🎨 Loading OBJ model: {fileName}");
                     UnityMainThreadDispatcher.Instance().Enqueue(() => LoadAndShowModel(savePath, fileName));
                 }
                 else if (fileName.Equals("name.txt", StringComparison.OrdinalIgnoreCase))
@@ -133,6 +151,7 @@ public class ModelReceiverServer : MonoBehaviour
                 }
             }
         }
+        Debug.Log("🔌 File client disconnected");
     }
 
     void ListenForControl()
@@ -563,33 +582,60 @@ public class ModelReceiverServer : MonoBehaviour
     void LoadAndShowModel(string path, string fileName)
     {
         string modelName = Path.GetFileNameWithoutExtension(fileName).ToLower();
+        Debug.Log($"🎯 LoadAndShowModel: {fileName} -> {modelName}");
+
         if (loadedModels.TryGetValue(modelName, out GameObject oldObj) && oldObj != null)
         {
+            Debug.Log($"🗑️ Destroying old model: {modelName}");
             Destroy(oldObj);
             loadedModels.Remove(modelName);
         }
+
+        Debug.Log($"🚀 Starting DelayedLoadModel coroutine for {modelName}");
         StartCoroutine(DelayedLoadModel(path, modelName));
 
 #if ENABLE_WINMD_SUPPORT && !UNITY_EDITOR
-Speak("模型接收完成");
+        Speak("模型接收完成");
+        Debug.Log("🔊 Playing voice: 模型接收完成");
+#else
+        Debug.Log("⚠️ Voice synthesis disabled (Editor mode)");
 #endif
     }
 
     IEnumerator DelayedLoadModel(string path, string modelName)
     {
+        Debug.Log($"⏳ DelayedLoadModel started for: {modelName}");
         yield return new WaitForEndOfFrame();
+
+        Debug.Log($"📦 Loading OBJ from: {path}");
         GameObject model = new Dummiesman.OBJLoader().Load(path);
+
+        if (model == null)
+        {
+            Debug.LogError($"❌ Failed to load model: {modelName}");
+            yield break;
+        }
+
+        Debug.Log($"✅ OBJ loaded successfully: {modelName}");
         model.name = modelName;
-        model.transform.position = Camera.main.transform.position + Camera.main.transform.forward * 1.5f;
+
+        Vector3 cameraPos = Camera.main.transform.position;
+        Vector3 cameraForward = Camera.main.transform.forward;
+        model.transform.position = cameraPos + cameraForward * 1.5f;
         model.transform.rotation = Quaternion.Euler(-90, 180, 0);
         model.transform.localScale = Vector3.one * 0.001f;
 
+        Debug.Log($"📍 Model position: {model.transform.position}");
+        Debug.Log($"🔄 Model rotation: {model.transform.rotation.eulerAngles}");
+        Debug.Log($"📏 Model scale: {model.transform.localScale}");
+
         loadedModels[modelName] = model;
+        Debug.Log($"💾 Model added to loadedModels: {modelName}");
 
         // 如果是 skin 模型，按 name.txt 重命名其子对象
         if (modelName == "skin" && skinChildNames.Count > 0)
         {
-            
+            Debug.Log($"🎨 Processing skin model with {skinChildNames.Count} names");
             skinModel = model;
             int count = 0;
             foreach (Transform child in model.transform)
@@ -631,6 +677,7 @@ Speak("模型接收完成");
                     count++;
                 }
             }
+            Debug.Log($"✅ Skin model processing completed: {count} children renamed");
         }
         if (modelName == "mark")
         {
@@ -849,8 +896,24 @@ Speak("模型接收完成");
             return model;
         }
         return null;
-
     }
+
+    // 获取已加载模型的信息
+    public System.Collections.Generic.Dictionary<string, string> GetLoadedModelsInfo()
+    {
+        var info = new System.Collections.Generic.Dictionary<string, string>();
+        foreach (var kvp in loadedModels)
+        {
+            if (kvp.Value != null)
+            {
+                // 获取子对象数量
+                int childCount = kvp.Value.transform.childCount;
+                info[kvp.Key] = $"{childCount} 个子对象";
+            }
+        }
+        return info;
+    }
+
     void OnApplicationQuit()
     {
         listener?.Stop();

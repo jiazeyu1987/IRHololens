@@ -1,0 +1,8 @@
+# HoloLens 模型发送器依赖
+# Python 3.7+
+
+# GUI 框架（tkinter 是 Python 标准库，通常无需安装）
+# 但在某些 Linux 发行版上可能需要单独安装：
+# Ubuntu/Debian: sudo apt-get install python3-tk
+
+# 无额外第三方依赖，仅使用 Python 标准库

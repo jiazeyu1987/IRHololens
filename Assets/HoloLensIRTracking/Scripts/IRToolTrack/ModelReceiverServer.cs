@@ -31,10 +31,12 @@ public class HololensCommand
 }
 public class ModelReceiverServer : MonoBehaviour
 {
+    private const string ControlApiVersion = "Control API v2";
+
     public int port = 9000;
     public int controlPort = 9100;
     public int heartbeatPort = 9200;
-
+     
     private TcpListener listener;
     private TcpListener controlListener;
     private TcpListener heartbeatListener;
@@ -55,7 +57,8 @@ public class ModelReceiverServer : MonoBehaviour
 
     void Start()
     {
-        Debug.Log("🚀 ModelReceiverServer.Start() called");
+        Debug.Log("🚀 ModelReceiverServer.Start() called xxx");
+        Debug.Log($"📘 {ControlApiVersion}");
 
         persistentRootPath = Application.persistentDataPath;
         UnityMainThreadDispatcher.Instance();
@@ -98,7 +101,7 @@ public class ModelReceiverServer : MonoBehaviour
             Debug.Log($"📨 New file connection from {client.Client.RemoteEndPoint}");
             ThreadPool.QueueUserWorkItem(HandleFileClient, client);
         }
-    }
+    } 
 
     void HandleFileClient(object obj)
     {
@@ -171,18 +174,59 @@ public class ModelReceiverServer : MonoBehaviour
         TcpClient client = obj as TcpClient;
         try
         {
-            using StreamReader reader = new(client.GetStream(), Encoding.UTF8);
+            string remote = client?.Client?.RemoteEndPoint?.ToString() ?? "unknown";
+            Debug.Log($"🎮 Control client connected: {remote}");
+            var utf8NoBom = new UTF8Encoding(false);
+            using StreamReader reader = new(client.GetStream(), utf8NoBom);
+            using StreamWriter writer = new(client.GetStream(), utf8NoBom) { AutoFlush = true };
             while (true)
             {
                 string line = reader.ReadLine();
                 if (string.IsNullOrEmpty(line)) break;
 
-                Debug.Log("📝 Received from client: " + line);
-
+                Debug.Log("📝 Control raw line: " + line);
 
                 {
-                    var command = JsonConvert.DeserializeObject<HololensCommand>(line);
-                    Debug.Log(command.type);
+                    HololensCommand command = null;
+                    Dictionary<string, object> response = null;
+                    try
+                    {
+                        command = JsonConvert.DeserializeObject<HololensCommand>(line);
+                    }
+                    catch (Exception ex)
+                    {
+                        response = new Dictionary<string, object>
+                        {
+                            ["ok"] = false,
+                            ["type"] = "parse_error",
+                            ["error"] = ex.Message
+                        };
+                    }
+
+                    if (response == null && (command == null || string.IsNullOrEmpty(command.type)))
+                    {
+                        response = new Dictionary<string, object>
+                        {
+                            ["ok"] = false,
+                            ["type"] = "invalid_command",
+                            ["error"] = "command/type is null"
+                        };
+                    }
+
+                    if (response != null)
+                    {
+                        string invalidJson = JsonConvert.SerializeObject(response);
+                        Debug.Log($"📤 Control response: {invalidJson}");
+                        writer.WriteLine(invalidJson);
+                        break;
+                    }
+
+                    Debug.Log($"🎯 Control command parsed: {command.type}");
+                    response = new Dictionary<string, object>()
+                    {
+                        ["ok"] = true,
+                        ["type"] = command.type
+                    };
                     if (command.type == "update_opacity")
                     {
                         string modelName = command.model_name.ToLower();
@@ -236,10 +280,7 @@ public class ModelReceiverServer : MonoBehaviour
                     else if (command.type == "add_point")
                     {
                         Debug.LogWarning("add point");
-                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
-                        {
-                            SpawnGreenSphereAtCube();
-                        });
+                        response = RunOnMainThreadSync(AddPointAndGetResponse);
                     }
                     else if (command.type == "add_test_point")
                     {
@@ -252,10 +293,12 @@ public class ModelReceiverServer : MonoBehaviour
                     else if (command.type == "remove_point")
                     {
                         Debug.LogWarning("remove point");
-                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
-                        {
-                            RemoveLastGreenSphere();
-                        });
+                        response = RunOnMainThreadSync(RemovePointAndGetResponse);
+                    }
+                    else if (command.type == "get_points")
+                    {
+                        Debug.LogWarning("get_points");
+                        response = RunOnMainThreadSync(GetPointsResponse);
                     }
                     else if (command.type == "register")
                     {
@@ -265,16 +308,33 @@ public class ModelReceiverServer : MonoBehaviour
                             HandleRegister();
                         });
                     }
+                    else if (command.type == "close" || command.type == "quit")
+                    {
+                        Debug.LogWarning("close app");
+                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+                        {
+                            Debug.Log("🛑 Received remote close command, quitting app.");
+                            Application.Quit();
+                        });
+                    }
                     else
                     {
                         Debug.LogWarning($"⚠️ Unknown command type: {command.type}");
+                        response["ok"] = false;
+                        response["error"] = "unknown_command";
                     }
+
+                    string responseJson = JsonConvert.SerializeObject(response);
+                    Debug.Log($"📤 Control response: {responseJson}");
+                    writer.WriteLine(responseJson);
+                    break;
                 }
             }
+            Debug.Log($"🎮 Control client disconnected: {remote}");
         }
         catch (Exception ex)
         {
-            Debug.LogError("❌ Error in control listener: " + ex.Message);
+            Debug.LogError("❌ Error in control listener: " + ex);
         }
         finally
         {
@@ -437,20 +497,116 @@ public class ModelReceiverServer : MonoBehaviour
         }
     }
 
-    public  void RemoveLastGreenSphere()
+    Dictionary<string, object> RunOnMainThreadSync(Func<Dictionary<string, object>> action, int timeoutMs = 15000)
     {
+        var done = new ManualResetEvent(false);
+        Dictionary<string, object> result = null;
+
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            try
+            {
+                result = action();
+            }
+            catch (Exception ex)
+            {
+                result = new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["error"] = ex.Message
+                };
+            }
+            finally
+            {
+                done.Set();
+            }
+        });
+
+        if (!done.WaitOne(timeoutMs))
+        {
+            Debug.LogError($"❌ RunOnMainThreadSync timeout after {timeoutMs}ms");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["error"] = "main_thread_timeout"
+            };
+        }
+
+        return result ?? new Dictionary<string, object> { ["ok"] = false, ["error"] = "null_result" };
+    }
+
+    Dictionary<string, object> AddPointAndGetResponse()
+    {
+        bool ok = TrySpawnGreenSphereAtCube(out Vector3 pos);
+        return new Dictionary<string, object>
+        {
+            ["ok"] = ok,
+            ["type"] = "add_point_ack",
+            ["count"] = addedPointCount,
+            ["x"] = pos.x,
+            ["y"] = pos.y,
+            ["z"] = pos.z
+        };
+    }
+
+    Dictionary<string, object> RemovePointAndGetResponse()
+    {
+        bool ok = TryRemoveLastGreenSphere(out Vector3 removedPos);
+        return new Dictionary<string, object>
+        {
+            ["ok"] = ok,
+            ["type"] = "remove_point_ack",
+            ["count"] = addedPointCount,
+            ["x"] = removedPos.x,
+            ["y"] = removedPos.y,
+            ["z"] = removedPos.z
+        };
+    }
+
+    Dictionary<string, object> GetPointsResponse()
+    {
+        var points = pointStack
+            .Reverse()
+            .Select((obj, idx) => new Dictionary<string, object>
+            {
+                ["index"] = idx + 1,
+                ["x"] = obj.transform.position.x,
+                ["y"] = obj.transform.position.y,
+                ["z"] = obj.transform.position.z
+            })
+            .ToList();
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_points_ack",
+            ["count"] = addedPointCount,
+            ["points"] = points
+        };
+    }
+
+    bool TryRemoveLastGreenSphere(out Vector3 removedPos)
+    {
+        removedPos = Vector3.zero;
         if (pointStack.Count > 0)
         {
             GameObject lastSphere = pointStack.Pop();
+            removedPos = lastSphere.transform.position;
             Destroy(lastSphere);
             addedPointCount--;
             Debug.Log($"❎ 删除了第 {addedPointCount + 1} 个绿色小球");
+            UpdateInfoMessage();
+            return true;
         }
-        else
-        {
-            Debug.Log("⚠️ 没有可删除的小球");
-        }
+
+        Debug.Log("⚠️ 没有可删除的小球");
         UpdateInfoMessage();
+        return false;
+    }
+
+    public  void RemoveLastGreenSphere()
+    {
+        TryRemoveLastGreenSphere(out _);
     }
 
     public void RemovePoint() {
@@ -469,18 +625,20 @@ public class ModelReceiverServer : MonoBehaviour
         });
     }
 
-      void SpawnGreenSphereAtCube()
+    bool TrySpawnGreenSphereAtCube(out Vector3 spawnedPos)
     {
+        spawnedPos = Vector3.zero;
         GameObject cube = GameObject.Find("V2/Cube");
         if (cube == null)
         {
             Debug.LogWarning("❌ 未找到 V2/Cube");
-            return;
+            return false;
         }
 
         GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         sphere.transform.position = cube.transform.position;
         sphere.transform.localScale = Vector3.one * 0.01f;
+        spawnedPos = sphere.transform.position;
 
         Renderer renderer = sphere.GetComponent<Renderer>();
         if (renderer != null)
@@ -493,6 +651,12 @@ public class ModelReceiverServer : MonoBehaviour
 
         Debug.Log($"✅ 添加了第 {addedPointCount} 个绿色小球");
         UpdateInfoMessage();
+        return true;
+    }
+
+    void SpawnGreenSphereAtCube()
+    {
+        TrySpawnGreenSphereAtCube(out _);
     }
 
     void SetMaterialOpaque(Material mat)

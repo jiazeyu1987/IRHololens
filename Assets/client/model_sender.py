@@ -9,8 +9,10 @@ import socket
 import struct
 import threading
 import json
+import time
+from datetime import datetime
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+from tkinter import ttk, filedialog, messagebox, scrolledtext, colorchooser
 from pathlib import Path
 
 
@@ -32,13 +34,22 @@ class HoloLensModelSender:
         self.files_to_send = []
         self.marker_count = 0
         self.control_points = []
+        self.model_items = []
+        self.required_points = 0
+        self.control_sock = None
+        self.control_reader = None
+        self.control_writer = None
+        self.control_target = None
+        self.control_lock = threading.Lock()
+        self.control_req_lock = threading.Lock()
+        self.control_req_seq = 0
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.create_widgets()
 
     def create_widgets(self):
         """创建界面组件"""
-
-        # 标题
         title_label = ttk.Label(
             self.root,
             text="HoloLens 2 IR 追踪系统 - 模型发送器",
@@ -46,22 +57,23 @@ class HoloLensModelSender:
         )
         title_label.pack(pady=10)
 
-        # IP 地址输入区域
-        ip_frame = ttk.LabelFrame(self.root, text="HoloLens 设备配置", padding=10)
+        self.control_state_var = tk.StringVar(value="控制端状态: 未连接")
+
+        ip_frame = ttk.LabelFrame(self.root, text="设备与连接", padding=10)
         ip_frame.pack(fill="x", padx=10, pady=5)
 
         ttk.Label(ip_frame, text="IP 地址:").grid(row=0, column=0, padx=5, sticky="w")
-        self.ip_entry = ttk.Entry(ip_frame, width=20)
+        self.ip_entry = ttk.Entry(ip_frame, width=18)
         self.ip_entry.insert(0, "127.0.0.1")
         self.ip_entry.grid(row=0, column=1, padx=5, sticky="w")
 
-        ttk.Label(ip_frame, text="端口:").grid(row=0, column=2, padx=5, sticky="w")
-        self.port_entry = ttk.Entry(ip_frame, width=10)
+        ttk.Label(ip_frame, text="上传端口:").grid(row=0, column=2, padx=5, sticky="w")
+        self.port_entry = ttk.Entry(ip_frame, width=8)
         self.port_entry.insert(0, str(self.port))
         self.port_entry.grid(row=0, column=3, padx=5, sticky="w")
 
         ttk.Label(ip_frame, text="控制端口:").grid(row=0, column=4, padx=5, sticky="w")
-        self.control_port_entry = ttk.Entry(ip_frame, width=10)
+        self.control_port_entry = ttk.Entry(ip_frame, width=8)
         self.control_port_entry.insert(0, str(self.control_port))
         self.control_port_entry.grid(row=0, column=5, padx=5, sticky="w")
 
@@ -70,112 +82,78 @@ class HoloLensModelSender:
         self.delay_entry.insert(0, "2.0")
         self.delay_entry.grid(row=0, column=7, padx=5, sticky="w")
 
-        # 文件夹选择区域
-        folder_frame = ttk.LabelFrame(self.root, text="选择模型文件夹", padding=10)
-        folder_frame.pack(fill="x", padx=10, pady=5)
+        connect_btn = ttk.Button(ip_frame, text="连接控制端", command=self.connect_control)
+        connect_btn.grid(row=0, column=8, padx=5)
+        disconnect_btn = ttk.Button(ip_frame, text="断开控制端", command=self.disconnect_control)
+        disconnect_btn.grid(row=0, column=9, padx=5)
+        ttk.Label(ip_frame, textvariable=self.control_state_var).grid(row=0, column=10, padx=10, sticky="w")
+
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=5)
+
+        upload_tab = ttk.Frame(self.notebook)
+        control_tab = ttk.Frame(self.notebook)
+        self.notebook.add(upload_tab, text="模型上传")
+        self.notebook.add(control_tab, text="控制与配准")
+
+        folder_frame = ttk.LabelFrame(upload_tab, text="选择模型文件夹", padding=10)
+        folder_frame.pack(fill="x", padx=5, pady=5)
 
         self.folder_path = tk.StringVar()
         folder_entry = ttk.Entry(folder_frame, textvariable=self.folder_path, width=50)
         folder_entry.grid(row=0, column=0, padx=5, sticky="ew")
 
-        browse_btn = ttk.Button(
-            folder_frame,
-            text="浏览...",
-            command=self.browse_folder
-        )
+        browse_btn = ttk.Button(folder_frame, text="浏览...", command=self.browse_folder)
         browse_btn.grid(row=0, column=1, padx=5)
-
-        refresh_btn = ttk.Button(
-            folder_frame,
-            text="刷新文件列表",
-            command=self.refresh_files
-        )
+        refresh_btn = ttk.Button(folder_frame, text="刷新文件列表", command=self.refresh_files)
         refresh_btn.grid(row=0, column=2, padx=5)
-
-        test_conn_btn = ttk.Button(
-            folder_frame,
-            text="测试连接",
-            command=self.test_connection
-        )
+        test_conn_btn = ttk.Button(folder_frame, text="测试上传连接", command=self.test_connection)
         test_conn_btn.grid(row=0, column=3, padx=5)
-
         folder_frame.columnconfigure(0, weight=1)
 
-        # 文件列表区域
-        list_frame = ttk.LabelFrame(self.root, text="待发送文件", padding=10)
-        list_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        list_frame = ttk.LabelFrame(upload_tab, text="待发送文件", padding=10)
+        list_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
-        # 创建 Treeview 显示文件列表
         columns = ("filename", "size", "type")
-        self.file_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=8)
-
+        self.file_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=10)
         self.file_tree.heading("filename", text="文件名")
         self.file_tree.heading("size", text="大小")
         self.file_tree.heading("type", text="类型")
-
-        self.file_tree.column("filename", width=300)
+        self.file_tree.column("filename", width=320)
         self.file_tree.column("size", width=100)
         self.file_tree.column("type", width=100)
-
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.file_tree.yview)
         self.file_tree.configure(yscrollcommand=scrollbar.set)
-
         self.file_tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        # 日志区域
-        log_frame = ttk.LabelFrame(self.root, text="发送日志", padding=10)
-        log_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        upload_btn_frame = ttk.Frame(upload_tab)
+        upload_btn_frame.pack(fill="x", padx=5, pady=5)
 
+        self.send_btn = ttk.Button(upload_btn_frame, text="发送全部文件", command=self.send_all_files, state="disabled")
+        self.send_btn.pack(side="left", padx=5)
+        debug_btn = ttk.Button(upload_btn_frame, text="💡 模型加载诊断", command=self.show_model_debug_info)
+        debug_btn.pack(side="left", padx=5)
+        check_btn = ttk.Button(upload_btn_frame, text="📋 检查文件", command=self.check_files)
+        check_btn.pack(side="left", padx=5)
+        clear_btn = ttk.Button(upload_btn_frame, text="清空日志", command=self.clear_log)
+        clear_btn.pack(side="left", padx=5)
+        self.progress = ttk.Progressbar(upload_btn_frame, mode="determinate", length=220)
+        self.progress.pack(side="right", padx=5)
+
+        log_frame = ttk.LabelFrame(upload_tab, text="日志", padding=10)
+        log_frame.pack(fill="both", expand=True, padx=5, pady=5)
         self.log_text = scrolledtext.ScrolledText(log_frame, height=10, state="disabled")
         self.log_text.pack(fill="both", expand=True)
 
-        # 按钮区域
-        button_frame = ttk.Frame(self.root)
-        button_frame.pack(fill="x", padx=10, pady=10)
-
-        self.send_btn = ttk.Button(
-            button_frame,
-            text="发送全部文件",
-            command=self.send_all_files,
-            state="disabled"
-        )
-        self.send_btn.pack(side="left", padx=5)
-
-        debug_btn = ttk.Button(
-            button_frame,
-            text="💡 模型加载诊断",
-            command=self.show_model_debug_info
-        )
-        debug_btn.pack(side="left", padx=5)
-
-        check_btn = ttk.Button(
-            button_frame,
-            text="📋 检查文件",
-            command=self.check_files
-        )
-        check_btn.pack(side="left", padx=5)
-
-        clear_btn = ttk.Button(
-            button_frame,
-            text="清空日志",
-            command=self.clear_log
-        )
-        clear_btn.pack(side="left", padx=5)
-
-        self.progress = ttk.Progressbar(
-            button_frame,
-            mode="determinate",
-            length=200
-        )
-        self.progress.pack(side="right", padx=5)
-
-        # 控制命令区域
-        control_frame = ttk.LabelFrame(self.root, text="标记点与配准控制", padding=10)
-        control_frame.pack(fill="x", padx=10, pady=5)
+        control_frame = ttk.LabelFrame(control_tab, text="标记点与配准控制", padding=10)
+        control_frame.pack(fill="x", padx=5, pady=5)
 
         self.marker_count_label = ttk.Label(control_frame, text=f"当前标记点个数: {self.marker_count}")
         self.marker_count_label.grid(row=0, column=0, padx=5, sticky="w")
+        self.required_points_var = tk.StringVar(value="所需控制点: 未知")
+        self.required_points_label = ttk.Label(control_frame, textvariable=self.required_points_var)
+        self.required_points_label.grid(row=0, column=7, padx=8, pady=2, sticky="w")
 
         add_point_btn = ttk.Button(
             control_frame,
@@ -219,6 +197,53 @@ class HoloLensModelSender:
         )
         sync_points_btn.grid(row=0, column=6, padx=5, pady=2)
 
+        required_btn = ttk.Button(
+            control_frame,
+            text="读取所需点数",
+            command=self.request_required_points
+        )
+        required_btn.grid(row=0, column=8, padx=5, pady=2)
+
+        models_btn = ttk.Button(
+            control_frame,
+            text="读取模型列表",
+            command=self.request_models_snapshot
+        )
+        models_btn.grid(row=0, column=9, padx=5, pady=2)
+
+        move_up_btn = ttk.Button(
+            control_frame,
+            text="探针上移(+步长)",
+            command=self.move_probe_up
+        )
+        move_up_btn.grid(row=2, column=1, padx=5, pady=2)
+
+        move_down_btn = ttk.Button(
+            control_frame,
+            text="探针下移(-步长)",
+            command=self.move_probe_down
+        )
+        move_down_btn.grid(row=2, column=2, padx=5, pady=2)
+
+        move_left_btn = ttk.Button(
+            control_frame,
+            text="探针左移(-步长)",
+            command=self.move_probe_left
+        )
+        move_left_btn.grid(row=2, column=3, padx=5, pady=2)
+
+        move_right_btn = ttk.Button(
+            control_frame,
+            text="探针右移(+步长)",
+            command=self.move_probe_right
+        )
+        move_right_btn.grid(row=2, column=4, padx=5, pady=2)
+
+        ttk.Label(control_frame, text="移动步长(mm):").grid(row=2, column=0, padx=(5, 2), pady=2, sticky="e")
+        self.move_step_mm_entry = ttk.Entry(control_frame, width=10)
+        self.move_step_mm_entry.insert(0, "1.0")
+        self.move_step_mm_entry.grid(row=2, column=5, padx=2, pady=2, sticky="w")
+
         ttk.Label(control_frame, text="X:").grid(row=1, column=0, padx=(5, 2), pady=2, sticky="e")
         self.point_x_entry = ttk.Entry(control_frame, width=10)
         self.point_x_entry.insert(0, "0.0")
@@ -234,11 +259,17 @@ class HoloLensModelSender:
         self.point_z_entry.insert(0, "0.0")
         self.point_z_entry.grid(row=1, column=5, padx=2, pady=2, sticky="w")
 
-        points_frame = ttk.LabelFrame(self.root, text="控制点列表(HoloLens真实坐标)", padding=10)
+        points_frame = ttk.LabelFrame(control_tab, text="控制点与模型列表", padding=10)
         points_frame.pack(fill="both", expand=False, padx=10, pady=5)
 
+        points_left = ttk.Frame(points_frame)
+        points_left.pack(side="left", fill="both", expand=True)
+        points_right = ttk.Frame(points_frame)
+        points_right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+
+        ttk.Label(points_left, text="控制点列表(HoloLens真实坐标)").pack(anchor="w", pady=(0, 4))
         self.points_tree = ttk.Treeview(
-            points_frame,
+            points_left,
             columns=("index", "x", "y", "z"),
             show="headings",
             height=6
@@ -253,15 +284,50 @@ class HoloLensModelSender:
         self.points_tree.column("y", width=120, anchor="center")
         self.points_tree.column("z", width=120, anchor="center")
 
-        points_scrollbar = ttk.Scrollbar(points_frame, orient="vertical", command=self.points_tree.yview)
+        points_scrollbar = ttk.Scrollbar(points_left, orient="vertical", command=self.points_tree.yview)
         self.points_tree.configure(yscrollcommand=points_scrollbar.set)
 
         self.points_tree.pack(side="left", fill="both", expand=True)
         points_scrollbar.pack(side="right", fill="y")
 
-        # 状态栏
+        ttk.Label(points_right, text="模型列表(已上传)").pack(anchor="w", pady=(0, 4))
+        models_header = ttk.Frame(points_right)
+        models_header.pack(fill="x")
+        ttk.Label(models_header, text="模型", width=12).pack(side="left", padx=(0, 4))
+        ttk.Label(models_header, text="颜色", width=10).pack(side="left", padx=(0, 4))
+        ttk.Label(models_header, text="透明度", width=10).pack(side="left")
+
+        models_canvas_wrap = ttk.Frame(points_right)
+        models_canvas_wrap.pack(fill="both", expand=True)
+        self.models_canvas = tk.Canvas(models_canvas_wrap, height=170, highlightthickness=0)
+        self.models_canvas.pack(side="left", fill="both", expand=True)
+        models_scrollbar = ttk.Scrollbar(models_canvas_wrap, orient="vertical", command=self.models_canvas.yview)
+        models_scrollbar.pack(side="right", fill="y")
+        self.models_canvas.configure(yscrollcommand=models_scrollbar.set)
+        self.models_rows_frame = ttk.Frame(self.models_canvas)
+        self.models_canvas_window = self.models_canvas.create_window((0, 0), window=self.models_rows_frame, anchor="nw")
+        self.models_rows_frame.bind(
+            "<Configure>",
+            lambda e: self.models_canvas.configure(scrollregion=self.models_canvas.bbox("all"))
+        )
+        self.models_canvas.bind(
+            "<Configure>",
+            lambda e: self.models_canvas.itemconfigure(self.models_canvas_window, width=e.width)
+        )
+
+        control_log_frame = ttk.LabelFrame(control_tab, text="控制日志", padding=10)
+        control_log_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+        self.control_log_text = scrolledtext.ScrolledText(control_log_frame, height=10, state="disabled")
+        self.control_log_text.pack(fill="both", expand=True)
+
+        control_log_btns = ttk.Frame(control_tab)
+        control_log_btns.pack(fill="x", padx=10, pady=(0, 5))
+        ttk.Button(control_log_btns, text="复制控制日志", command=self.copy_control_log).pack(side="left", padx=5)
+        ttk.Button(control_log_btns, text="清空控制日志", command=self.clear_control_log).pack(side="left", padx=5)
+
         self.status_label = ttk.Label(
-            self.root,
+            control_tab,
             text="就绪",
             relief="sunken",
             anchor="w"
@@ -756,6 +822,52 @@ class HoloLensModelSender:
         # 当前 Unity 服务端默认不一定实现 close/quit 指令；仍发送尝试
         self.send_control_command("close")
 
+    def move_probe_up(self):
+        step_mm = self.get_move_step_mm()
+        if step_mm is None:
+            return
+        self.send_control_command("move_probe_up", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+
+    def move_probe_down(self):
+        step_mm = self.get_move_step_mm()
+        if step_mm is None:
+            return
+        self.send_control_command("move_probe_down", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+
+    def move_probe_left(self):
+        step_mm = self.get_move_step_mm()
+        if step_mm is None:
+            return
+        self.send_control_command("move_probe_left", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+
+    def move_probe_right(self):
+        step_mm = self.get_move_step_mm()
+        if step_mm is None:
+            return
+        self.send_control_command("move_probe_right", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+
+    def get_move_step_mm(self):
+        raw = self.move_step_mm_entry.get().strip()
+        try:
+            mm = float(raw)
+        except ValueError:
+            messagebox.showerror("错误", "移动步长必须是数字")
+            return None
+
+        if mm <= 0:
+            messagebox.showerror("错误", "移动步长必须大于 0")
+            return None
+        if mm > 20:
+            messagebox.showerror("错误", "移动步长不能大于 20mm")
+            return None
+        return mm
+
+    def request_probe_state(self, retry=0):
+        self.send_control_command(
+            "get_probe_state",
+            success_callback=lambda response: self.on_probe_state_success(response, retry)
+        )
+
     def test_control_roundtrip(self):
         def _cb(response):
             if response:
@@ -768,33 +880,114 @@ class HoloLensModelSender:
 
     def on_add_point_success(self, response=None):
         if not response:
-            self.log("ℹ️ add_point 已发送，但服务端未返回坐标。请确认HoloLens已部署新版服务端。")
+            self.control_log("ℹ️ add_point 已发送，但服务端未返回坐标。请确认HoloLens已部署新版服务端。")
             self.request_points_snapshot()
             return
         if not response.get("ok", False):
-            self.log("⚠️ add_point 服务端返回失败")
+            self.control_log("⚠️ add_point 服务端返回失败")
+            return
+        if response.get("queued"):
+            self.control_log("ℹ️ add_point 已入队，200ms 后自动同步控制点")
+            self.root.after(200, self.request_points_snapshot)
             return
         self.request_points_snapshot()
 
     def on_remove_point_success(self, response=None):
         if not response:
-            self.log("ℹ️ remove_point 已发送，但服务端未返回回包。")
+            self.control_log("ℹ️ remove_point 已发送，但服务端未返回回包。")
             self.request_points_snapshot()
             return
         if not response.get("ok", False):
-            self.log("⚠️ remove_point 服务端返回失败")
+            self.control_log("⚠️ remove_point 服务端返回失败")
+            return
+        if response.get("queued"):
+            self.control_log("ℹ️ remove_point 已入队，200ms 后自动同步控制点")
+            self.root.after(200, self.request_points_snapshot)
             return
         self.request_points_snapshot()
 
     def request_points_snapshot(self):
         self.send_control_command("get_points", success_callback=self.on_get_points_success)
 
-    def on_get_points_success(self, response=None):
+    def request_required_points(self):
+        self.send_control_command("get_required_points", success_callback=self.on_get_required_points_success)
+
+    def request_models_snapshot(self):
+        self.send_control_command("get_models", success_callback=self.on_get_models_success)
+
+    def on_get_required_points_success(self, response=None):
         if not response:
-            self.log("⚠️ get_points 未收到回包")
+            self.control_log("⚠️ get_required_points 未收到回包")
             return
         if not response.get("ok", False):
-            self.log(f"⚠️ get_points 失败: {response.get('error', 'unknown')}")
+            self.control_log(f"⚠️ get_required_points 失败: {response.get('error', 'unknown')}")
+            return
+
+        required = int(response.get("required_points", 0))
+        mark_loaded = bool(response.get("mark_loaded", False))
+        child_count = int(response.get("mark_child_count", 0))
+        self.required_points = required
+        self.required_points_var.set(f"所需控制点: {required}")
+        self.control_log(
+            f"📐 所需控制点={required}, mark_loaded={mark_loaded}, mark_child_count={child_count}"
+        )
+
+    def on_get_models_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ get_models 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ get_models 失败: {response.get('error', 'unknown')}")
+            return
+
+        raw_models = response.get("models", [])
+        parsed = []
+        for m in raw_models:
+            if isinstance(m, str):
+                ms = m.strip()
+                if ms.startswith("{") and ms.endswith("}"):
+                    try:
+                        m = json.loads(ms)
+                    except Exception:
+                        pass
+            if isinstance(m, dict):
+                name = str(m.get("name", "")).strip()
+                if not name:
+                    # 兼容异常数据结构，避免整段 JSON 被显示为模型名
+                    continue
+                parsed.append({
+                    "name": name,
+                    "r": float(m.get("r", 1.0)),
+                    "g": float(m.get("g", 1.0)),
+                    "b": float(m.get("b", 1.0)),
+                    "a": float(m.get("a", 1.0)),
+                    "opacity_state": str(m.get("opacity_state", "不透明")),
+                    "opacity_percent": self.alpha_to_percent(float(m.get("a", 1.0))),
+                })
+            else:
+                name = str(m).strip()
+                if not name or (name.startswith("{") and name.endswith("}")):
+                    continue
+                parsed.append({
+                    "name": name,
+                    "r": 1.0,
+                    "g": 1.0,
+                    "b": 1.0,
+                    "a": 1.0,
+                    "opacity_state": "不透明",
+                    "opacity_percent": 100,
+                })
+
+        self.model_items = parsed
+        self.refresh_models_panel()
+        self.control_log(f"📦 已同步模型列表: {len(parsed)} 个")
+
+    def on_get_points_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ get_points 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ get_points 失败: {response.get('error', 'unknown')}")
             return
 
         points = response.get("points", [])
@@ -812,7 +1005,46 @@ class HoloLensModelSender:
         self.marker_count = int(response.get("count", len(parsed_points)))
         self.marker_count_label.config(text=f"当前标记点个数: {self.marker_count}")
         self.refresh_points_tree()
-        self.log(f"📍 已同步控制点: {len(parsed_points)} 个")
+        self.control_log(f"📍 已同步控制点: {len(parsed_points)} 个")
+
+    def on_move_probe_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ 探针移动未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ 探针移动失败: {response.get('error', 'unknown')}")
+            return
+        if response.get("queued"):
+            self.control_log("ℹ️ 探针移动已入队，稍后读取最新探针状态")
+            self.root.after(120, self.request_probe_state)
+            return
+        x = float(response.get("x", 0.0))
+        y = float(response.get("y", 0.0))
+        z = float(response.get("z", 0.0))
+        self.control_log(f"🧭 探针当前位置: ({x:.4f}, {y:.4f}, {z:.4f})")
+
+    def on_probe_state_success(self, response=None, retry=0):
+        if not response:
+            self.control_log("⚠️ get_probe_state 未收到回包")
+            return
+        if not response.get("ok", False):
+            err = response.get("error", "unknown")
+            if err == "probe_state_not_ready" and retry < 1:
+                self.control_log("ℹ️ 探针状态尚未就绪，300ms后自动重试一次")
+                self.root.after(300, lambda: self.request_probe_state(retry=retry + 1))
+                return
+            self.control_log(f"⚠️ get_probe_state 失败: {err}")
+            return
+        x = float(response.get("x", 0.0))
+        y = float(response.get("y", 0.0))
+        z = float(response.get("z", 0.0))
+        ox = float(response.get("offset_x", 0.0))
+        oy = float(response.get("offset_y", 0.0))
+        oz = float(response.get("offset_z", 0.0))
+        self.control_log(
+            f"🧭 探针状态 x={x:.4f}, y={y:.4f}, z={z:.4f}, "
+            f"offset=({ox:.4f}, {oy:.4f}, {oz:.4f})"
+        )
 
     def refresh_points_tree(self):
         for item in self.points_tree.get_children():
@@ -821,7 +1053,150 @@ class HoloLensModelSender:
         for idx, (x, y, z) in enumerate(self.control_points, 1):
             self.points_tree.insert("", "end", values=(idx, f"{x:.4f}", f"{y:.4f}", f"{z:.4f}"))
 
-    def send_control_command(self, command_type, success_callback=None):
+    def refresh_models_panel(self):
+        for child in self.models_rows_frame.winfo_children():
+            child.destroy()
+
+        for idx, item in enumerate(self.model_items):
+            name = item["name"]
+            r, g, b = item["r"], item["g"], item["b"]
+            opacity_percent = int(item.get("opacity_percent", self.alpha_to_percent(float(item.get("a", 1.0)))))
+
+            row = ttk.Frame(self.models_rows_frame)
+            row.grid(row=idx, column=0, sticky="ew", pady=2)
+            row.columnconfigure(0, weight=1)
+
+            ttk.Label(row, text=name, width=14).pack(side="left", padx=(0, 4))
+            color_text = f"#{int(max(0, min(1, r))*255):02X}{int(max(0, min(1, g))*255):02X}{int(max(0, min(1, b))*255):02X}"
+            tk.Button(
+                row,
+                text="",
+                width=3,
+                bg=color_text,
+                activebackground=color_text,
+                relief="raised",
+                bd=1,
+                command=lambda n=name, cr=r, cg=g, cb=b: self.change_model_color(n, cr, cg, cb)
+            ).pack(side="left", padx=(0, 4))
+            ttk.Button(
+                row,
+                text=f"{opacity_percent}%",
+                command=lambda n=name: self.cycle_model_opacity(n)
+            ).pack(side="left")
+
+    def change_model_color(self, model_name, cur_r, cur_g, cur_b):
+        init_rgb = (int(cur_r * 255), int(cur_g * 255), int(cur_b * 255))
+        _, hex_code = colorchooser.askcolor(color=init_rgb, title=f"选择 {model_name} 颜色")
+        if not hex_code:
+            return
+        hex_code = hex_code.lstrip("#")
+        try:
+            r = int(hex_code[0:2], 16) / 255.0
+            g = int(hex_code[2:4], 16) / 255.0
+            b = int(hex_code[4:6], 16) / 255.0
+        except Exception:
+            self.control_log("⚠️ 颜色解析失败")
+            return
+
+        for item in self.model_items:
+            if item["name"] == model_name:
+                item["r"] = r
+                item["g"] = g
+                item["b"] = b
+                break
+        self.refresh_models_panel()
+
+        self.send_control_command(
+            "set_model_color",
+            extra_payload={"model_name": model_name, "colorR": r, "colorG": g, "colorB": b},
+            success_callback=lambda resp: self.on_model_action_done("set_model_color", model_name, resp)
+        )
+
+    def cycle_model_opacity(self, model_name):
+        for item in self.model_items:
+            if item["name"] == model_name:
+                curr = int(item.get("opacity_percent", 100))
+                if curr >= 100:
+                    nxt = 30
+                elif curr >= 30:
+                    nxt = 0
+                else:
+                    nxt = 100
+                item["opacity_percent"] = nxt
+                item["a"] = self.percent_to_alpha(nxt)
+                break
+        self.refresh_models_panel()
+
+        self.send_control_command(
+            "cycle_model_opacity",
+            extra_payload={"model_name": model_name},
+            success_callback=lambda resp: self.on_model_action_done("cycle_model_opacity", model_name, resp)
+        )
+
+    def on_model_action_done(self, action, model_name, response=None):
+        if not response:
+            self.control_log(f"⚠️ {action} 未收到回包: {model_name}")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ {action} 失败: {model_name}, error={response.get('error', 'unknown')}")
+            return
+        self.control_log(f"✅ {action} 已发送: {model_name}（模型列表仅在手动“读取模型列表”时刷新）")
+
+    def alpha_to_percent(self, alpha):
+        if alpha >= 0.65:
+            return 100
+        if alpha > 0.05:
+            return 30
+        return 0
+
+    def percent_to_alpha(self, percent):
+        if percent >= 100:
+            return 1.0
+        if percent >= 30:
+            return 0.3
+        return 0.0
+
+    def set_control_status(self, text):
+        self.root.after(0, lambda: self.control_state_var.set(f"控制端状态: {text}"))
+
+    def connect_control(self):
+        ip = self.ip_entry.get().strip()
+        port_str = self.control_port_entry.get().strip()
+        if not ip:
+            messagebox.showerror("错误", "请输入 HoloLens IP 地址")
+            return
+        try:
+            control_port = int(port_str)
+        except ValueError:
+            messagebox.showerror("错误", "控制端口必须是数字")
+            return
+
+        self.set_control_status("连接中...")
+
+        def _work():
+            try:
+                self.control_log("尝试建立控制长连接...")
+                with self.control_lock:
+                    self._ensure_control_connection_locked(ip, control_port)
+                self.set_control_status(f"已连接 {ip}:{control_port}")
+                self.control_log(f"✅ 控制端已连接: {ip}:{control_port}")
+            except Exception as e:
+                with self.control_lock:
+                    self._close_control_connection_locked()
+                self.set_control_status("连接失败")
+                self.control_log(f"❌ 控制端连接失败: {e}")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def disconnect_control(self):
+        def _work():
+            with self.control_lock:
+                self._close_control_connection_locked()
+            self.set_control_status("未连接")
+            self.control_log("🔌 控制端已断开")
+        threading.Thread(target=_work, daemon=True).start()
+
+    def send_control_command(self, command_type, success_callback=None, extra_payload=None):
         """通过控制端口发送 JSON 指令到 HoloLens"""
         ip = self.ip_entry.get().strip()
         port_str = self.control_port_entry.get().strip()
@@ -838,60 +1213,129 @@ class HoloLensModelSender:
 
         thread = threading.Thread(
             target=self.send_control_command_thread,
-            args=(ip, control_port, command_type, success_callback),
+            args=(ip, control_port, command_type, success_callback, extra_payload),
             daemon=True
         )
         thread.start()
 
-    def send_control_command_thread(self, ip, control_port, command_type, success_callback=None):
+    def send_control_command_thread(self, ip, control_port, command_type, success_callback=None, extra_payload=None):
+        req_id = self.next_control_req_id()
+        payload = {
+            "type": command_type,
+            "req_id": req_id,
+            "client_ms": int(time.time() * 1000),
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        self.control_log(f"📨 控制命令payload[{req_id}]: {json.dumps(payload, ensure_ascii=False)}")
+
         try:
-            payload = {"type": command_type}
-            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            self.log(f"📨 控制命令payload: {json.dumps(payload, ensure_ascii=False)}")
+            t0 = time.perf_counter()
+            with self.control_lock:
+                if self.control_sock is None or self.control_target != (ip, control_port):
+                    raise RuntimeError("控制端未连接，请先点击“连接控制端”")
+                response = self._send_control_request_locked(ip, control_port, payload)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                # 控制命令可能需要等待 Unity 主线程调度，给足回包时间
-                sock.settimeout(20)
-                sock.connect((ip, control_port))
-                sock.sendall(data)
-                response_line = b""
-                try:
-                    while True:
-                        chunk = sock.recv(4096)
-                        if not chunk:
-                            break
-                        response_line += chunk
-                        if b"\n" in response_line:
-                            break
-                except socket.timeout:
-                    # 旧版服务端可能不回包，或网络延迟导致超时
-                    self.log(f"⏱️ 等待控制回包超时: {ip}:{control_port}")
-                    # 保留已接收的部分数据，后续尝试解析
-                    pass
-
-            response = {}
-            if response_line:
-                raw = response_line.decode("utf-8", errors="replace").strip()
-                raw = raw.lstrip("\ufeff")
-                if "\n" in raw:
-                    raw = raw.splitlines()[0].strip()
-                self.log(f"📥 控制回包原文: {raw}")
-                try:
-                    response = json.loads(raw)
-                except Exception:
-                    self.log("⚠️ 控制回包不是合法JSON")
-                    response = {}
-
-            self.log(f"✅ 控制命令已发送: {command_type} -> {ip}:{control_port}")
+            self.control_log(f"✅ 控制命令已发送[{req_id}]: {command_type} -> {ip}:{control_port}, elapsed={elapsed_ms}ms")
             if not response:
-                self.log("ℹ️ 未收到HoloLens回包（可能是旧版服务端），命令已发送。")
-            self.status_label["text"] = f"控制命令发送成功: {command_type}"
+                self.control_log(f"ℹ️ 未收到控制回包[{req_id}]")
+            self.root.after(0, lambda: self._set_status_text(f"控制命令发送成功: {command_type}"))
 
             if success_callback:
                 self.root.after(0, lambda r=response: success_callback(r))
         except Exception as e:
-            self.log(f"❌ 控制命令发送失败({command_type}): {str(e)}")
-            self.status_label["text"] = f"控制命令发送失败: {command_type}"
+            self.control_log(f"❌ 控制命令发送失败[{req_id}]({command_type}): {str(e)}")
+            self.root.after(0, lambda: self._set_status_text(f"控制命令发送失败: {command_type}"))
+
+    def _set_status_text(self, text):
+        self.status_label["text"] = text
+
+    def next_control_req_id(self):
+        with self.control_req_lock:
+            self.control_req_seq += 1
+            return f"py-{self.control_req_seq:06d}"
+
+    def _close_control_connection_locked(self):
+        for obj in (self.control_reader, self.control_writer, self.control_sock):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self.control_reader = None
+        self.control_writer = None
+        self.control_sock = None
+        self.control_target = None
+
+    def _ensure_control_connection_locked(self, ip, control_port):
+        target = (ip, control_port)
+        if self.control_sock and self.control_target == target:
+            return
+
+        self._close_control_connection_locked()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(20)
+        sock.connect(target)
+        self.control_reader = sock.makefile("r", encoding="utf-8", newline="\n")
+        self.control_writer = sock.makefile("w", encoding="utf-8", newline="\n")
+        self.control_sock = sock
+        self.control_target = target
+        self.control_log(f"🔌 控制长连接已建立: {ip}:{control_port}")
+
+    def _send_control_request_locked(self, ip, control_port, payload):
+        last_error = None
+        for attempt in range(2):
+            try:
+                self._ensure_control_connection_locked(ip, control_port)
+                req_id = payload.get("req_id", "n/a")
+                self.control_log(f"➡️ 发送[{req_id}] attempt={attempt + 1}")
+                self.control_writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self.control_writer.flush()
+                wait_start = time.perf_counter()
+                self.control_log(f"⏳ 等待回包[{req_id}] ...")
+                raw = self.control_reader.readline()
+                if not raw:
+                    raise ConnectionError("control socket closed by server")
+                raw = raw.strip().lstrip("\ufeff")
+                self.control_log(f"📥 控制回包原文: {raw}")
+                elapsed_ms = int((time.perf_counter() - wait_start) * 1000)
+                data = json.loads(raw) if raw else {}
+                self.control_log(f"✅ 回包解析完成[{req_id}], wait={elapsed_ms}ms, type={data.get('type', 'n/a')}, ok={data.get('ok')}")
+                return data
+            except Exception as e:
+                last_error = e
+                self.control_log(f"⚠️ 控制长连接异常，准备重连: {e} (attempt={attempt + 1})")
+                self._close_control_connection_locked()
+                self.set_control_status("连接异常")
+        raise last_error
+
+    def on_close(self):
+        with self.control_lock:
+            self._close_control_connection_locked()
+        self.root.destroy()
+
+    def control_log(self, message):
+        stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        line = f"[{stamp}] {message}"
+
+        def _log():
+            self.control_log_text.config(state="normal")
+            self.control_log_text.insert("end", line + "\n")
+            self.control_log_text.see("end")
+            self.control_log_text.config(state="disabled")
+        self.root.after(0, _log)
+
+    def clear_control_log(self):
+        self.control_log_text.config(state="normal")
+        self.control_log_text.delete(1.0, "end")
+        self.control_log_text.config(state="disabled")
+
+    def copy_control_log(self):
+        text = self.control_log_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.control_log("✅ 已复制控制日志到剪贴板")
 
     def log(self, message):
         """添加日志"""

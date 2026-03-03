@@ -19,6 +19,11 @@ public class UnityMainThreadDispatcher : MonoBehaviour
 
     public void Enqueue(Action action)
     {
+        if (action == null)
+        {
+            Debug.LogWarning("⚠️ UnityMainThreadDispatcher.Enqueue received null action");
+            return;
+        }
         lock (executionQueue)
         {
             executionQueue.Enqueue(action);
@@ -27,11 +32,25 @@ public class UnityMainThreadDispatcher : MonoBehaviour
 
     void Update()
     {
-        lock (executionQueue)
+        while (true)
         {
-            while (executionQueue.Count > 0)
+            Action action = null;
+            lock (executionQueue)
             {
-                executionQueue.Dequeue().Invoke();
+                if (executionQueue.Count == 0)
+                {
+                    break;
+                }
+                action = executionQueue.Dequeue();
+            }
+
+            try
+            {
+                action?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"❌ UnityMainThreadDispatcher action exception: {ex}");
             }
         }
     }

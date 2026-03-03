@@ -50,7 +50,7 @@ public class VideoReceiver : MonoBehaviour
         {
             videoThread?.Abort();
         }
-        catch (Exception e)
+        catch (Exception)
         {
             //Debug.LogWarning("[VideoReceiver] Failed to abort thread: " + e.Message);
         }
@@ -72,7 +72,7 @@ public class VideoReceiver : MonoBehaviour
                 //Debug.Log("[VideoReceiver] Client connected from " + client.Client.RemoteEndPoint.ToString());
                 ThreadPool.QueueUserWorkItem(HandleVideoClient, client);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 //Debug.LogError("[VideoReceiver] AcceptTcpClient failed: " + ex.Message);
             }
@@ -121,7 +121,7 @@ public class VideoReceiver : MonoBehaviour
                     //Debug.Log("[VideoReceiver] Image successfully displayed. Size: " + newTexture.width + "x" + newTexture.height);
                 });
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 //Debug.LogError("[VideoReceiver] Exception while handling client: " + ex.Message);
             }
@@ -152,7 +152,7 @@ public class VideoReceiver : MonoBehaviour
             File.WriteAllBytes(path, bytes);
             //Debug.Log("[VideoReceiver] Image saved to: " + path);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             //Debug.LogError("[VideoReceiver] Failed to save image: " + ex.Message);
         }

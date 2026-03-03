@@ -13,10 +13,10 @@ using System.Linq;
 
 public class StartupSpeech : MonoBehaviour
 {
-    async void Start()
+    void Start()
     {
 #if ENABLE_WINMD_SUPPORT && !UNITY_EDITOR
-        await SpeakAsync("程序已启动");
+        _ = SpeakAsync("程序已启动");
 #endif
     }
 

@@ -43,6 +43,8 @@ public class IRTrackingUIManager : MonoBehaviour
         if (modelServer == null)
             modelServer = FindObjectOfType<ModelReceiverServer>();
 
+        HideVideoCanvas();
+
         // 设置控制面板背景颜色
         SetupPanelBackground();
 
@@ -79,6 +81,20 @@ public class IRTrackingUIManager : MonoBehaviour
         }
         Debug.LogWarning($"{objectName} GameObject not found.");
         return null;
+    }
+
+    void HideVideoCanvas()
+    {
+        GameObject videoCanvas = GameObject.Find("VideoCanvas");
+        if (videoCanvas != null)
+        {
+            videoCanvas.SetActive(false);
+            Debug.Log("✅ VideoCanvas hidden");
+        }
+        else
+        {
+            Debug.LogWarning("⚠️ VideoCanvas not found");
+        }
     }
 
     void SetupPanelBackground()

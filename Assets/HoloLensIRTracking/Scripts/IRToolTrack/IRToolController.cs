@@ -31,6 +31,7 @@ namespace IRToolTrack
         private bool _stableTrackingState = false; // 过滤后的稳定状态
 
         public bool StableTracking => _stableTrackingState;
+        public Vector3 ManualOffset { get; private set; } = Vector3.zero;
         // 🔹 当前是否正在被追踪（识别出位姿）
         public bool isTracking { get; private set; } = false;
 
@@ -103,6 +104,16 @@ namespace IRToolTrack
             _subStatus = Status.Inactive;
         }
 
+        public void AddManualOffset(Vector3 delta)
+        {
+            ManualOffset += delta;
+        }
+
+        public void ResetManualOffset()
+        {
+            ManualOffset = Vector3.zero;
+        }
+
         void Update()
         {
             if (_subStatus == Status.Inactive)
@@ -166,7 +177,7 @@ namespace IRToolTrack
                 }
             }
 
-            transform.position = targetPosition;
+            transform.position = targetPosition + ManualOffset;
             transform.rotation = targetRotation;
             lastUpdate = trackingTimestamp;
         }

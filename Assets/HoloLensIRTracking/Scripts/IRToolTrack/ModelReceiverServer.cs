@@ -10,6 +10,7 @@ using System.Threading;
 using System.Collections;
 using System.Linq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using TMPro;
 
 using UnityEngine.SceneManagement;
@@ -28,10 +29,21 @@ public class HololensCommand
     public float colorR { get; set; }
     public float colorG { get; set; }
     public float colorB { get; set; }
+    public float step_mm { get; set; }
 }
+
+public class ModelVisualState
+{
+    public float r;
+    public float g;
+    public float b;
+    public float a;
+}
+
 public class ModelReceiverServer : MonoBehaviour
 {
     private const string ControlApiVersion = "Control API v2";
+    private const float ProbeStepMeters = 0.001f;
 
     public int port = 9000;
     public int controlPort = 9100;
@@ -48,10 +60,25 @@ public class ModelReceiverServer : MonoBehaviour
     private string persistentRootPath;
     private readonly object connectionLock = new();
     private readonly object modelInfoLock = new();
+    private readonly object loadedModelsLock = new();
+    private readonly object modelVisualLock = new();
+    private readonly object probeStateLock = new();
+    private readonly object requiredPointsLock = new();
+    private readonly object pointCacheLock = new();
+    private int controlReqSeq = 0;
+    private bool hasProbeStateCache = false;
+    private Vector3 probePosCache = Vector3.zero;
+    private Vector3 probeOffsetCache = Vector3.zero;
+    private int requiredPointsCache = 0;
+    private bool markLoadedCache = false;
+    private int markChildCountCache = 0;
+    private int pointCountCache = 0;
+    private List<Vector3> pointPosCache = new();
     int addedPointCount = 0;
     private Stack<GameObject> pointStack = new(); // 添加栈结构记录小球
     private GameObject skinModel;
     private Dictionary<string, GameObject> loadedModels = new();
+    private Dictionary<string, ModelVisualState> modelVisualCache = new();
     private Dictionary<string, List<Dictionary<string, object>>> modelInfoCache = new();
     private List<TcpClient> heartbeatClients = new();
 
@@ -104,7 +131,7 @@ public class ModelReceiverServer : MonoBehaviour
     } 
 
     void HandleFileClient(object obj)
-    {
+    { 
         TcpClient client = obj as TcpClient;
         using (client)
         using (NetworkStream stream = client.GetStream())
@@ -113,8 +140,8 @@ public class ModelReceiverServer : MonoBehaviour
             while (stream.CanRead && ReadExact(stream, sizeBuffer, 8))
             {
                 if (BitConverter.IsLittleEndian) Array.Reverse(sizeBuffer);
-                long fileSize = BitConverter.ToInt64(sizeBuffer, 0);
-
+                long fileSize = BitConverter.ToInt64(sizeBuffer, 0); 
+                 
                 byte[] nameLenBuffer = new byte[2];
                 if (!ReadExact(stream, nameLenBuffer, 2)) break;
                 ushort nameLength = (ushort)((nameLenBuffer[0] << 8) | nameLenBuffer[1]);
@@ -175,7 +202,7 @@ public class ModelReceiverServer : MonoBehaviour
         try
         {
             string remote = client?.Client?.RemoteEndPoint?.ToString() ?? "unknown";
-            Debug.Log($"🎮 Control client connected: {remote}");
+            Debug.Log($"🎮 Control client connected: {remote}, thread={Thread.CurrentThread.ManagedThreadId}");
             var utf8NoBom = new UTF8Encoding(false);
             using StreamReader reader = new(client.GetStream(), utf8NoBom);
             using StreamWriter writer = new(client.GetStream(), utf8NoBom) { AutoFlush = true };
@@ -184,7 +211,23 @@ public class ModelReceiverServer : MonoBehaviour
                 string line = reader.ReadLine();
                 if (string.IsNullOrEmpty(line)) break;
 
-                Debug.Log("📝 Control raw line: " + line);
+                string reqId = $"svr-{Interlocked.Increment(ref controlReqSeq)}";
+                try
+                {
+                    var rawObj = JObject.Parse(line);
+                    var rawReqId = rawObj.Value<string>("req_id");
+                    if (!string.IsNullOrWhiteSpace(rawReqId))
+                    {
+                        reqId = rawReqId;
+                    }
+                }
+                catch
+                {
+                    // ignore parse here; formal parse below will produce parse_error response
+                }
+
+                Debug.Log($"📝 Control raw line [req_id={reqId}]: {line}");
+                var cmdWatch = System.Diagnostics.Stopwatch.StartNew();
 
                 {
                     HololensCommand command = null;
@@ -199,6 +242,7 @@ public class ModelReceiverServer : MonoBehaviour
                         {
                             ["ok"] = false,
                             ["type"] = "parse_error",
+                            ["req_id"] = reqId,
                             ["error"] = ex.Message
                         };
                     }
@@ -209,6 +253,7 @@ public class ModelReceiverServer : MonoBehaviour
                         {
                             ["ok"] = false,
                             ["type"] = "invalid_command",
+                            ["req_id"] = reqId,
                             ["error"] = "command/type is null"
                         };
                     }
@@ -218,14 +263,15 @@ public class ModelReceiverServer : MonoBehaviour
                         string invalidJson = JsonConvert.SerializeObject(response);
                         Debug.Log($"📤 Control response: {invalidJson}");
                         writer.WriteLine(invalidJson);
-                        break;
+                        continue;
                     }
 
-                    Debug.Log($"🎯 Control command parsed: {command.type}");
+                    Debug.Log($"🎯 Control command parsed: {command.type}, req_id={reqId}");
                     response = new Dictionary<string, object>()
                     {
                         ["ok"] = true,
-                        ["type"] = command.type
+                        ["type"] = command.type,
+                        ["req_id"] = reqId
                     };
                     if (command.type == "update_opacity")
                     {
@@ -280,7 +326,7 @@ public class ModelReceiverServer : MonoBehaviour
                     else if (command.type == "add_point")
                     {
                         Debug.LogWarning("add point");
-                        response = RunOnMainThreadSync(AddPointAndGetResponse);
+                        response = QueueAddPoint(reqId);
                     }
                     else if (command.type == "add_test_point")
                     {
@@ -293,12 +339,28 @@ public class ModelReceiverServer : MonoBehaviour
                     else if (command.type == "remove_point")
                     {
                         Debug.LogWarning("remove point");
-                        response = RunOnMainThreadSync(RemovePointAndGetResponse);
+                        response = QueueRemovePoint(reqId);
                     }
                     else if (command.type == "get_points")
                     {
                         Debug.LogWarning("get_points");
-                        response = RunOnMainThreadSync(GetPointsResponse);
+                        response = GetPointsResponse();
+                    }
+                    else if (command.type == "get_required_points")
+                    {
+                        response = GetRequiredPointsResponse();
+                    }
+                    else if (command.type == "get_models")
+                    {
+                        response = GetModelsResponse();
+                    }
+                    else if (command.type == "set_model_color")
+                    {
+                        response = QueueSetModelColor(command, reqId);
+                    }
+                    else if (command.type == "cycle_model_opacity")
+                    {
+                        response = QueueCycleModelOpacity(command, reqId);
                     }
                     else if (command.type == "register")
                     {
@@ -307,6 +369,30 @@ public class ModelReceiverServer : MonoBehaviour
                         {
                             HandleRegister();
                         });
+                    }
+                    else if (command.type == "move_probe_up")
+                    {
+                        float stepM = ResolveStepMeters(command);
+                        response = QueueProbeMove(new Vector3(0f, stepM, 0f), command.type, reqId, stepM);
+                    }
+                    else if (command.type == "move_probe_down")
+                    {
+                        float stepM = ResolveStepMeters(command);
+                        response = QueueProbeMove(new Vector3(0f, -stepM, 0f), command.type, reqId, stepM);
+                    }
+                    else if (command.type == "move_probe_left")
+                    {
+                        float stepM = ResolveStepMeters(command);
+                        response = QueueProbeMove(new Vector3(-stepM, 0f, 0f), command.type, reqId, stepM);
+                    }
+                    else if (command.type == "move_probe_right")
+                    {
+                        float stepM = ResolveStepMeters(command);
+                        response = QueueProbeMove(new Vector3(stepM, 0f, 0f), command.type, reqId, stepM);
+                    }
+                    else if (command.type == "get_probe_state")
+                    {
+                        response = GetProbeStateResponse();
                     }
                     else if (command.type == "close" || command.type == "quit")
                     {
@@ -324,13 +410,33 @@ public class ModelReceiverServer : MonoBehaviour
                         response["error"] = "unknown_command";
                     }
 
+                    response["req_id"] = reqId;
+                    response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     string responseJson = JsonConvert.SerializeObject(response);
-                    Debug.Log($"📤 Control response: {responseJson}");
+                    Debug.Log($"📤 Control response [req_id={reqId}]: {responseJson}");
                     writer.WriteLine(responseJson);
-                    break;
+                    cmdWatch.Stop();
+                    Debug.Log($"⏱️ Control command done: {command.type}, req_id={reqId}, elapsed={cmdWatch.ElapsedMilliseconds}ms");
+                    continue;
                 }
             }
             Debug.Log($"🎮 Control client disconnected: {remote}");
+        }
+        catch (ThreadAbortException)
+        {
+            Debug.LogWarning("ℹ️ Control listener thread aborted");
+        }
+        catch (IOException ioEx) when (ioEx.InnerException is ThreadAbortException)
+        {
+            Debug.LogWarning("ℹ️ Control client IO aborted by thread shutdown");
+        }
+        catch (IOException ioEx)
+        {
+            Debug.LogWarning("ℹ️ Control client disconnected with IO exception: " + ioEx.Message);
+        }
+        catch (ObjectDisposedException)
+        {
+            Debug.LogWarning("ℹ️ Control listener disposed");
         }
         catch (Exception ex)
         {
@@ -344,54 +450,100 @@ public class ModelReceiverServer : MonoBehaviour
 
     void HandleRegister()
     {
-        if (!loadedModels.TryGetValue("mark", out GameObject markModel) || !loadedModels.TryGetValue("skin", out GameObject skinModel))
+        try
         {
-            Debug.LogError("❌ mark 或 skin 模型未加载");
-            return;
-        }
+            if (!loadedModels.TryGetValue("mark", out GameObject markModel) || !loadedModels.TryGetValue("skin", out GameObject skinModel))
+            {
+                Debug.LogError("❌ register 失败: mark 或 skin 模型未加载");
+                return;
+            }
 
-        if (pointStack.Count < 4)
+            if (markModel == null || skinModel == null)
+            {
+                Debug.LogError("❌ register 失败: mark/skin GameObject 为 null");
+                return;
+            }
+
+            int requiredCount = GetRequiredPointCount();
+            if (requiredCount == 0)
+            {
+                Debug.LogError("❌ register 失败: 未找到可用的 mark 控制点（required=0）");
+                return;
+            }
+
+            if (requiredCount < 3)
+            {
+                Debug.LogError($"❌ register 失败: 所需点数不足 3（required={requiredCount}），无法解刚体变换");
+                return;
+            }
+
+            if (pointStack.Count < requiredCount)
+            {
+                Debug.LogWarning($"⚠️ register 跳过: 当前添加的小球数量为 {pointStack.Count}，不足所需 {requiredCount} 个");
+                return;
+            }
+
+            var markPointChildren = markModel.transform
+                .Cast<Transform>()
+                .Where(t => t.GetComponent<Renderer>() != null)
+                .Take(requiredCount)
+                .ToList();
+
+            Vector3[] sourcePoints = new Vector3[requiredCount];
+            for (int i = 0; i < requiredCount; i++)
+            {
+                Transform child = markPointChildren[i];
+                Renderer renderer = child.GetComponent<Renderer>();
+                Vector3 center = renderer.bounds.center;
+                if (!IsFinite(center))
+                {
+                    Debug.LogError($"❌ register 失败: mark 点坐标非法, index={i}, center={center}");
+                    return;
+                }
+                sourcePoints[i] = center;
+                Debug.Log($"📌 mark{i + 1} 中心点: {center}");
+            }
+
+            var latestN = pointStack.Reverse().Take(requiredCount).Reverse().ToArray();
+            if (latestN.Any(go => go == null))
+            {
+                Debug.LogError("❌ register 失败: 目标点中存在已销毁对象，请先同步/重建点");
+                return;
+            }
+            Vector3[] targetPoints = latestN.Select(obj => obj.transform.position).ToArray();
+            for (int i = 0; i < requiredCount; i++)
+            {
+                if (!IsFinite(targetPoints[i]))
+                {
+                    Debug.LogError($"❌ register 失败: 目标点坐标非法, index={i}, pos={targetPoints[i]}");
+                    return;
+                }
+                Debug.Log($"🎯 目标点{i + 1}: {targetPoints[i]}");
+            }
+
+            Matrix4x4 transformMatrix = ComputeRigidTransform(sourcePoints.ToList(), targetPoints.ToList());
+            if (!IsFinite(transformMatrix))
+            {
+                Debug.LogError("❌ register 失败: 配准矩阵包含 NaN/Inf");
+                return;
+            }
+
+            foreach (Transform child in markModel.transform)
+            {
+                child.position = transformMatrix.MultiplyPoint3x4(child.position);
+            }
+
+            foreach (Transform child in skinModel.transform)
+            {
+                child.position = transformMatrix.MultiplyPoint3x4(child.position);
+            }
+
+            Debug.Log($"✅ 配准完成：mark/skin 已应用刚体变换, used_points={requiredCount}");
+        }
+        catch (Exception ex)
         {
-            Debug.LogWarning($"⚠️ 当前添加的小球数量为 {pointStack.Count}，不足 4 个，无法完成配准");
-            return;
+            Debug.LogError($"❌ register 异常: {ex}");
         }
-
-        // 获取 mark 模型中前 4 个子模型的中心坐标
-        Vector3[] sourcePoints = new Vector3[4];
-        for (int i = 0; i < 4; i++)
-        {
-            Transform child = markModel.transform.GetChild(i);
-            Vector3 center = child.GetComponent<Renderer>().bounds.center;
-            sourcePoints[i] = center;
-            Debug.Log($"📌 mark{i + 1} 中心点: {center}");
-        }
-
-        // 获取 pointStack 中最近添加的 4 个小球的位置
-        Vector3[] targetPoints = pointStack.Reverse().Take(4).Reverse().Select(obj => obj.transform.position).ToArray();
-        for (int i = 0; i < 4; i++)
-        {
-            Debug.Log($"🎯 目标点{i + 1}: {targetPoints[i]}");
-        }
-
-        // 使用 KabschSolver 计算刚体变换
-        var solver = new KabschSolver();
-        solver.SolveKabsch(sourcePoints, targetPoints);
-        Matrix4x4 transformMatrix = solver.GetMatrix();
-
-        // 应用变换到 mark 模型和 skin 模型的所有子对象
-        foreach (Transform child in markModel.transform)
-        {
-            Vector3 newPos = transformMatrix.MultiplyPoint3x4(child.position);
-            child.position = newPos;
-        }
-
-        foreach (Transform child in skinModel.transform)
-        {
-            Vector3 newPos = transformMatrix.MultiplyPoint3x4(child.position);
-            child.position = newPos;
-        }
-
-        Debug.Log("✅ Kabsch 配准完成：mark → add_point 小球");
     }
     void AddTestPointsFromFixedCoords()
     {
@@ -442,6 +594,7 @@ public class ModelReceiverServer : MonoBehaviour
             Debug.Log($"🧪 添加扰动测试球 {sphere.name} 于位置: {finalPos}");
         }
 
+        RefreshPointCacheFromStack();
         UpdateInfoMessage();
     }
 
@@ -499,13 +652,21 @@ public class ModelReceiverServer : MonoBehaviour
 
     Dictionary<string, object> RunOnMainThreadSync(Func<Dictionary<string, object>> action, int timeoutMs = 15000)
     {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Debug.Log($"🧵 RunOnMainThreadSync enqueue, timeout={timeoutMs}ms, callerThread={Thread.CurrentThread.ManagedThreadId}");
         var done = new ManualResetEvent(false);
         Dictionary<string, object> result = null;
+        bool canceled = false;
 
         UnityMainThreadDispatcher.Instance().Enqueue(() =>
         {
+            if (canceled)
+            {
+                return;
+            }
             try
             {
+                Debug.Log($"🧵 RunOnMainThreadSync execute on main thread, frame={Time.frameCount}");
                 result = action();
             }
             catch (Exception ex)
@@ -524,6 +685,7 @@ public class ModelReceiverServer : MonoBehaviour
 
         if (!done.WaitOne(timeoutMs))
         {
+            canceled = true;
             Debug.LogError($"❌ RunOnMainThreadSync timeout after {timeoutMs}ms");
             return new Dictionary<string, object>
             {
@@ -532,7 +694,98 @@ public class ModelReceiverServer : MonoBehaviour
             };
         }
 
+        watch.Stop();
+        Debug.Log($"🧵 RunOnMainThreadSync finished, elapsed={watch.ElapsedMilliseconds}ms");
         return result ?? new Dictionary<string, object> { ["ok"] = false, ["error"] = "null_result" };
+    }
+
+    Dictionary<string, object> QueueProbeMove(Vector3 delta, string cmdType, string reqId, float stepMeters)
+    {
+        Debug.Log($"🧭 QueueProbeMove enqueue: cmd={cmdType}, req_id={reqId}, step_m={stepMeters:F6}, delta=({delta.x:F4},{delta.y:F4},{delta.z:F4}), thread={Thread.CurrentThread.ManagedThreadId}");
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            try
+            {
+                Debug.Log($"🧭 QueueProbeMove executing on main thread: cmd={cmdType}, req_id={reqId}, frame={Time.frameCount}");
+                var r = MoveProbeAndGetResponse(delta, cmdType, stepMeters);
+                r["req_id"] = reqId;
+                Debug.Log($"🧭 Probe move queued exec done: {JsonConvert.SerializeObject(r)}");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"❌ Probe move queued exec failed: cmd={cmdType}, req_id={reqId}, ex={ex}");
+            }
+        });
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = cmdType + "_ack",
+            ["queued"] = true,
+            ["step_m"] = stepMeters
+        };
+    }
+
+    Dictionary<string, object> QueueAddPoint(string reqId)
+    {
+        Debug.Log($"📌 QueueAddPoint enqueue: req_id={reqId}");
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            try
+            {
+                var r = AddPointAndGetResponse();
+                r["req_id"] = reqId;
+                Debug.Log($"📌 QueueAddPoint done: {JsonConvert.SerializeObject(r)}");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"❌ QueueAddPoint failed: req_id={reqId}, ex={ex}");
+            }
+        });
+
+        int countSnapshot;
+        lock (pointCacheLock)
+        {
+            countSnapshot = pointCountCache;
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "add_point_ack",
+            ["queued"] = true,
+            ["count"] = countSnapshot
+        };
+    }
+
+    Dictionary<string, object> QueueRemovePoint(string reqId)
+    {
+        Debug.Log($"📌 QueueRemovePoint enqueue: req_id={reqId}");
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            try
+            {
+                var r = RemovePointAndGetResponse();
+                r["req_id"] = reqId;
+                Debug.Log($"📌 QueueRemovePoint done: {JsonConvert.SerializeObject(r)}");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"❌ QueueRemovePoint failed: req_id={reqId}, ex={ex}");
+            }
+        });
+
+        int countSnapshot;
+        lock (pointCacheLock)
+        {
+            countSnapshot = pointCountCache;
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "remove_point_ack",
+            ["queued"] = true,
+            ["count"] = countSnapshot
+        };
     }
 
     Dictionary<string, object> AddPointAndGetResponse()
@@ -565,24 +818,301 @@ public class ModelReceiverServer : MonoBehaviour
 
     Dictionary<string, object> GetPointsResponse()
     {
-        var points = pointStack
-            .Reverse()
-            .Select((obj, idx) => new Dictionary<string, object>
-            {
-                ["index"] = idx + 1,
-                ["x"] = obj.transform.position.x,
-                ["y"] = obj.transform.position.y,
-                ["z"] = obj.transform.position.z
-            })
-            .ToList();
+        List<Vector3> snapshot;
+        int countSnapshot;
+        lock (pointCacheLock)
+        {
+            snapshot = new List<Vector3>(pointPosCache);
+            countSnapshot = pointCountCache;
+        }
+        var points = snapshot.Select((p, idx) => new Dictionary<string, object>
+        {
+            ["index"] = idx + 1,
+            ["x"] = p.x,
+            ["y"] = p.y,
+            ["z"] = p.z
+        }).ToList();
 
         return new Dictionary<string, object>
         {
             ["ok"] = true,
             ["type"] = "get_points_ack",
-            ["count"] = addedPointCount,
+            ["count"] = countSnapshot,
             ["points"] = points
         };
+    }
+
+    Dictionary<string, object> GetRequiredPointsResponse()
+    {
+        int required;
+        bool markLoaded;
+        int childCount;
+        lock (requiredPointsLock)
+        {
+            required = requiredPointsCache;
+            markLoaded = markLoadedCache;
+            childCount = markChildCountCache;
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_required_points_ack",
+            ["required_points"] = required,
+            ["mark_loaded"] = markLoaded,
+            ["mark_child_count"] = childCount
+        };
+    }
+
+    Dictionary<string, object> GetModelsResponse()
+    {
+        List<string> names;
+        lock (loadedModelsLock)
+        {
+            names = loadedModels.Keys.OrderBy(k => k).ToList();
+        }
+        var models = new List<Dictionary<string, object>>();
+        lock (modelVisualLock)
+        {
+            foreach (var name in names)
+            {
+                if (modelVisualCache.TryGetValue(name, out var vs))
+                {
+                    models.Add(new Dictionary<string, object>
+                    {
+                        ["name"] = name,
+                        ["r"] = vs.r,
+                        ["g"] = vs.g,
+                        ["b"] = vs.b,
+                        ["a"] = vs.a,
+                        ["opacity_state"] = OpacityStateLabel(vs.a),
+                    });
+                }
+                else
+                {
+                    models.Add(new Dictionary<string, object>
+                    {
+                        ["name"] = name,
+                        ["r"] = 1f,
+                        ["g"] = 1f,
+                        ["b"] = 1f,
+                        ["a"] = 1f,
+                        ["opacity_state"] = OpacityStateLabel(1f),
+                    });
+                }
+            }
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_models_ack",
+            ["count"] = names.Count,
+            ["models"] = models
+        };
+    }
+
+    Dictionary<string, object> QueueSetModelColor(HololensCommand command, string reqId)
+    {
+        string modelName = (command.model_name ?? "").ToLowerInvariant();
+        float r = Mathf.Clamp01(command.colorR);
+        float g = Mathf.Clamp01(command.colorG);
+        float b = Mathf.Clamp01(command.colorB);
+
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            ApplyModelColor(modelName, new Color(r, g, b, 1f));
+            RefreshModelVisualCache(modelName);
+            Debug.Log($"🎨 set_model_color done: model={modelName}, rgb=({r:F3},{g:F3},{b:F3}), req_id={reqId}");
+        });
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "set_model_color_ack",
+            ["queued"] = true,
+            ["model_name"] = modelName,
+        };
+    }
+
+    Dictionary<string, object> QueueCycleModelOpacity(HololensCommand command, string reqId)
+    {
+        string modelName = (command.model_name ?? "").ToLowerInvariant();
+        float nextAlpha = 1f;
+        lock (modelVisualLock)
+        {
+            if (modelVisualCache.TryGetValue(modelName, out var vs))
+            {
+                nextAlpha = NextOpacityAlpha(vs.a);
+            }
+            else
+            {
+                nextAlpha = 0.3f;
+            }
+        }
+
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            ApplyModelOpacity(modelName, nextAlpha);
+            RefreshModelVisualCache(modelName);
+            Debug.Log($"🫧 cycle_model_opacity done: model={modelName}, alpha={nextAlpha:F3}, req_id={reqId}");
+        });
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "cycle_model_opacity_ack",
+            ["queued"] = true,
+            ["model_name"] = modelName,
+            ["next_alpha"] = nextAlpha,
+            ["opacity_state"] = OpacityStateLabel(nextAlpha),
+        };
+    }
+
+    int GetRequiredPointCount()
+    {
+        lock (requiredPointsLock)
+        {
+            return requiredPointsCache;
+        }
+    }
+
+    void ResetRequiredPointsCache()
+    {
+        lock (requiredPointsLock)
+        {
+            requiredPointsCache = 0;
+            markLoadedCache = false;
+            markChildCountCache = 0;
+        }
+        Debug.Log("📐 Required points cache reset (mark not loaded)");
+    }
+
+    void UpdateRequiredPointsCacheFromMarkModel(GameObject markModel)
+    {
+        if (markModel == null)
+        {
+            ResetRequiredPointsCache();
+            return;
+        }
+
+        int childCount = markModel.transform.childCount;
+        int count = 0;
+        foreach (Transform child in markModel.transform)
+        {
+            if (child.GetComponent<Renderer>() != null)
+            {
+                count++;
+            }
+        }
+
+        lock (requiredPointsLock)
+        {
+            requiredPointsCache = count;
+            markLoadedCache = true;
+            markChildCountCache = childCount;
+        }
+        Debug.Log($"📐 Required points cache updated: required={count}, mark_child_count={childCount}");
+    }
+
+    Dictionary<string, object> GetProbeStateResponse()
+    {
+        lock (probeStateLock)
+        {
+            if (!hasProbeStateCache)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["type"] = "get_probe_state_ack",
+                    ["error"] = "probe_state_not_ready"
+                };
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["type"] = "get_probe_state_ack",
+                ["x"] = probePosCache.x,
+                ["y"] = probePosCache.y,
+                ["z"] = probePosCache.z,
+                ["offset_x"] = probeOffsetCache.x,
+                ["offset_y"] = probeOffsetCache.y,
+                ["offset_z"] = probeOffsetCache.z
+            };
+        }
+    }
+
+    Dictionary<string, object> MoveProbeAndGetResponse(Vector3 delta, string cmdType, float stepMeters)
+    {
+        GameObject cube = GameObject.Find("V2/Cube");
+        if (cube == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = cmdType + "_ack",
+                ["error"] = "probe_cube_not_found"
+            };
+        }
+
+        Vector3 before = cube.transform.position;
+        Vector3 reportedAfter = before;
+        Vector3 finalOffset = Vector3.zero;
+        var controller = cube.GetComponentInParent<IRToolTrack.IRToolController>();
+        if (controller != null)
+        {
+            Vector3 offsetBefore = controller.ManualOffset;
+            controller.AddManualOffset(delta);
+            Vector3 offsetAfter = controller.ManualOffset;
+            finalOffset = offsetAfter;
+            // 立即可视化位移，避免等待追踪帧更新时用户看不到移动
+            controller.transform.position += delta;
+            reportedAfter = cube.transform.position;
+            Debug.Log($"🧭 Probe offset updated via IRToolController: before=({offsetBefore.x:F4},{offsetBefore.y:F4},{offsetBefore.z:F4}), after=({offsetAfter.x:F4},{offsetAfter.y:F4},{offsetAfter.z:F4})");
+        }
+        else
+        {
+            cube.transform.position += delta;
+            reportedAfter = cube.transform.position;
+            finalOffset = Vector3.zero;
+            Debug.Log("🧭 Probe moved directly because IRToolController not found in parent");
+        }
+
+        Debug.Log($"🧭 Probe moved {cmdType}: ({before.x:F4},{before.y:F4},{before.z:F4}) -> ({reportedAfter.x:F4},{reportedAfter.y:F4},{reportedAfter.z:F4}), actualCube=({cube.transform.position.x:F4},{cube.transform.position.y:F4},{cube.transform.position.z:F4})");
+        UpdateProbeStateCache(reportedAfter, finalOffset, cmdType);
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = cmdType + "_ack",
+            ["x"] = reportedAfter.x,
+            ["y"] = reportedAfter.y,
+            ["z"] = reportedAfter.z,
+            ["step_m"] = stepMeters
+        };
+    }
+
+    float ResolveStepMeters(HololensCommand command)
+    {
+        float mm = command != null ? command.step_mm : 0f;
+        if (float.IsNaN(mm) || float.IsInfinity(mm) || mm <= 0f)
+        {
+            mm = ProbeStepMeters * 1000f;
+        }
+
+        // 防止异常输入导致大跳变，限制在 0.1mm~20mm
+        mm = Mathf.Clamp(mm, 0.1f, 20f);
+        return mm / 1000f;
+    }
+
+    void UpdateProbeStateCache(Vector3 pos, Vector3 offset, string source)
+    {
+        lock (probeStateLock)
+        {
+            probePosCache = pos;
+            probeOffsetCache = offset;
+            hasProbeStateCache = true;
+        }
+        Debug.Log($"🧭 Probe cache updated ({source}): pos=({pos.x:F4},{pos.y:F4},{pos.z:F4}), offset=({offset.x:F4},{offset.y:F4},{offset.z:F4})");
     }
 
     bool TryRemoveLastGreenSphere(out Vector3 removedPos)
@@ -595,6 +1125,7 @@ public class ModelReceiverServer : MonoBehaviour
             Destroy(lastSphere);
             addedPointCount--;
             Debug.Log($"❎ 删除了第 {addedPointCount + 1} 个绿色小球");
+            RefreshPointCacheFromStack();
             UpdateInfoMessage();
             return true;
         }
@@ -648,15 +1179,124 @@ public class ModelReceiverServer : MonoBehaviour
         sphere.name = "GreenSphere_" + (++addedPointCount);
 
         pointStack.Push(sphere);
+        RefreshPointCacheFromStack();
 
         Debug.Log($"✅ 添加了第 {addedPointCount} 个绿色小球");
         UpdateInfoMessage();
         return true;
     }
 
+    void RefreshPointCacheFromStack()
+    {
+        var list = pointStack.Reverse().Select(go => go.transform.position).ToList();
+        lock (pointCacheLock)
+        {
+            pointPosCache = list;
+            pointCountCache = addedPointCount;
+        }
+        Debug.Log($"📍 Point cache updated: count={pointCountCache}");
+    }
+
     void SpawnGreenSphereAtCube()
     {
         TrySpawnGreenSphereAtCube(out _);
+    }
+
+    void ApplyModelColor(string modelName, Color targetColor)
+    {
+        GameObject model = null;
+        lock (loadedModelsLock)
+        {
+            loadedModels.TryGetValue(modelName, out model);
+        }
+        if (model == null)
+        {
+            Debug.LogWarning($"⚠️ set_model_color: model not found: {modelName}");
+            return;
+        }
+
+        foreach (var renderer in model.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            if (renderer.material == null) continue;
+            var c = renderer.material.color;
+            c.r = targetColor.r;
+            c.g = targetColor.g;
+            c.b = targetColor.b;
+            renderer.material.color = c;
+        }
+    }
+
+    void ApplyModelOpacity(string modelName, float alpha)
+    {
+        GameObject model = null;
+        lock (loadedModelsLock)
+        {
+            loadedModels.TryGetValue(modelName, out model);
+        }
+        if (model == null)
+        {
+            Debug.LogWarning($"⚠️ cycle_model_opacity: model not found: {modelName}");
+            return;
+        }
+
+        foreach (var renderer in model.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            if (renderer.material == null) continue;
+            if (alpha < 0.999f)
+            {
+                SetMaterialTransparent(renderer.material, alpha);
+            }
+            else
+            {
+                SetMaterialOpaque(renderer.material);
+                var c = renderer.material.color;
+                c.a = 1f;
+                renderer.material.color = c;
+            }
+        }
+    }
+
+    void RefreshModelVisualCache(string modelName)
+    {
+        GameObject model = null;
+        lock (loadedModelsLock)
+        {
+            loadedModels.TryGetValue(modelName, out model);
+        }
+        if (model == null)
+        {
+            return;
+        }
+        var renderer = model.GetComponentsInChildren<MeshRenderer>(true).FirstOrDefault(r => r.material != null);
+        if (renderer == null || renderer.material == null)
+        {
+            return;
+        }
+        var c = renderer.material.color;
+        lock (modelVisualLock)
+        {
+            modelVisualCache[modelName] = new ModelVisualState
+            {
+                r = c.r,
+                g = c.g,
+                b = c.b,
+                a = c.a,
+            };
+        }
+    }
+
+    float NextOpacityAlpha(float currentAlpha)
+    {
+        if (currentAlpha >= 0.65f) return 0.3f;   // 不透明 -> 半透明
+        if (currentAlpha > 0.05f) return 0.0f;    // 半透明 -> 透明
+        return 1.0f;                               // 透明 -> 不透明
+    }
+
+    string OpacityStateLabel(float alpha)
+    {
+        if (alpha >= 0.65f) return "不透明";
+        if (alpha > 0.05f) return "半透明";
+        return "透明";
     }
 
     void SetMaterialOpaque(Material mat)
@@ -748,11 +1388,27 @@ public class ModelReceiverServer : MonoBehaviour
         string modelName = Path.GetFileNameWithoutExtension(fileName).ToLower();
         Debug.Log($"🎯 LoadAndShowModel: {fileName} -> {modelName}");
 
-        if (loadedModels.TryGetValue(modelName, out GameObject oldObj) && oldObj != null)
+        GameObject oldObj = null;
+        lock (loadedModelsLock)
+        {
+            loadedModels.TryGetValue(modelName, out oldObj);
+        }
+        if (oldObj != null)
         {
             Debug.Log($"🗑️ Destroying old model: {modelName}");
             Destroy(oldObj);
-            loadedModels.Remove(modelName);
+            lock (loadedModelsLock)
+            {
+                loadedModels.Remove(modelName);
+            }
+            lock (modelVisualLock)
+            {
+                modelVisualCache.Remove(modelName);
+            }
+            if (modelName == "mark")
+            {
+                ResetRequiredPointsCache();
+            }
         }
 
         Debug.Log($"🚀 Starting DelayedLoadModel coroutine for {modelName}");
@@ -783,9 +1439,18 @@ public class ModelReceiverServer : MonoBehaviour
         Debug.Log($"✅ OBJ loaded successfully: {modelName}");
         model.name = modelName;
 
-        Vector3 cameraPos = Camera.main.transform.position;
-        Vector3 cameraForward = Camera.main.transform.forward;
-        model.transform.position = cameraPos + cameraForward * 1.5f;
+        Camera cam = Camera.main;
+        if (cam != null)
+        {
+            Vector3 cameraPos = cam.transform.position;
+            Vector3 cameraForward = cam.transform.forward;
+            model.transform.position = cameraPos + cameraForward * 1.5f;
+        }
+        else
+        {
+            model.transform.position = new Vector3(0f, 0f, 1.5f);
+            Debug.LogWarning("⚠️ Camera.main is null, fallback position applied");
+        }
         model.transform.rotation = Quaternion.Euler(-90, 180, 0);
         model.transform.localScale = Vector3.one * 0.001f;
 
@@ -793,14 +1458,26 @@ public class ModelReceiverServer : MonoBehaviour
         Debug.Log($"🔄 Model rotation: {model.transform.rotation.eulerAngles}");
         Debug.Log($"📏 Model scale: {model.transform.localScale}");
 
-        loadedModels[modelName] = model;
+        lock (loadedModelsLock)
+        {
+            loadedModels[modelName] = model;
+        }
         Debug.Log($"💾 Model added to loadedModels: {modelName}");
+        if (modelName == "mark")
+        {
+            UpdateRequiredPointsCacheFromMarkModel(model);
+        }
+
+        if (modelName == "skin")
+        {
+            skinModel = model;
+            Debug.Log($"💾 skinModel reference updated: {(skinModel != null)}");
+        }
 
         // 如果是 skin 模型，按 name.txt 重命名其子对象
         if (modelName == "skin" && skinChildNames.Count > 0)
         {
             Debug.Log($"🎨 Processing skin model with {skinChildNames.Count} names");
-            skinModel = model;
             int count = 0;
             foreach (Transform child in model.transform)
             {
@@ -845,9 +1522,7 @@ public class ModelReceiverServer : MonoBehaviour
         }
         if (modelName == "mark")
         {
-            model.transform.position = skinModel.transform.position;
-            model.transform.rotation = skinModel.transform.rotation;
-            model.transform.localScale = skinModel.transform.localScale;
+            AlignMarkToSkinIfReady(model);
             int total = model.transform.childCount;
             int index = 0;
 
@@ -871,6 +1546,20 @@ public class ModelReceiverServer : MonoBehaviour
                 }
             }
         }
+        else if (modelName == "skin")
+        {
+            GameObject markObj = null;
+            lock (loadedModelsLock)
+            {
+                loadedModels.TryGetValue("mark", out markObj);
+            }
+            if (markObj != null)
+            {
+                AlignMarkToSkinIfReady(markObj);
+            }
+        }
+
+        RefreshModelVisualCache(modelName);
         // 构建心跳信息缓存
         var childrenInfo = new List<Dictionary<string, object>>();
         foreach (Transform child in model.transform)
@@ -889,6 +1578,25 @@ public class ModelReceiverServer : MonoBehaviour
         {
             modelInfoCache[modelName] = childrenInfo;
         }
+    }
+
+    void AlignMarkToSkinIfReady(GameObject markObj)
+    {
+        if (markObj == null)
+        {
+            return;
+        }
+
+        if (skinModel == null)
+        {
+            Debug.LogWarning("⚠️ mark 已加载，但 skin 尚未加载，延后对齐");
+            return;
+        }
+
+        markObj.transform.position = skinModel.transform.position;
+        markObj.transform.rotation = skinModel.transform.rotation;
+        markObj.transform.localScale = skinModel.transform.localScale;
+        Debug.Log("✅ mark 已对齐到 skin");
     }
 
     public void OnRegister() {
@@ -998,7 +1706,15 @@ public class ModelReceiverServer : MonoBehaviour
         // 使用 a0->a1 与 b0->b1 的方向对齐估算旋转
         Vector3 aDir = srcCentered[1] - srcCentered[0];
         Vector3 bDir = dstCentered[1] - dstCentered[0];
-        Quaternion rotation = Quaternion.FromToRotation(aDir, bDir);
+        Quaternion rotation = Quaternion.identity;
+        if (aDir.sqrMagnitude > 1e-10f && bDir.sqrMagnitude > 1e-10f)
+        {
+            rotation = Quaternion.FromToRotation(aDir, bDir);
+        }
+        else
+        {
+            Debug.LogWarning("⚠️ register: 点集方向向量过小，旋转退化为单位四元数");
+        }
 
         // 6. 平移向量 t = dstCentroid - R * srcCentroid
         Vector3 translation = dstCentroid - rotation * srcCentroid;
@@ -1007,6 +1723,28 @@ public class ModelReceiverServer : MonoBehaviour
         Matrix4x4 result = Matrix4x4.TRS(translation, rotation, Vector3.one);
 
         return result;
+    }
+
+    bool IsFinite(Vector3 v)
+    {
+        return !(float.IsNaN(v.x) || float.IsNaN(v.y) || float.IsNaN(v.z) ||
+                 float.IsInfinity(v.x) || float.IsInfinity(v.y) || float.IsInfinity(v.z));
+    }
+
+    bool IsFinite(Matrix4x4 m)
+    {
+        for (int r = 0; r < 4; r++)
+        {
+            for (int c = 0; c < 4; c++)
+            {
+                float v = m[r, c];
+                if (float.IsNaN(v) || float.IsInfinity(v))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
    
 

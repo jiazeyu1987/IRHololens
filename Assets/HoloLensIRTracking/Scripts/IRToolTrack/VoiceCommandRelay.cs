@@ -1,10 +1,11 @@
-﻿using UnityEngine;
+using UnityEngine;
 using Microsoft.MixedReality.Toolkit.Input;
 using Microsoft.MixedReality.Toolkit;
+using System;
 
 public class VoiceCommandRelay : MonoBehaviour, IMixedRealitySpeechHandler
 {
-    public ModelReceiverServer server;  // 拖入你的服务端脚本
+    public ModelReceiverServer server;
 
     void OnEnable()
     {
@@ -18,8 +19,8 @@ public class VoiceCommandRelay : MonoBehaviour, IMixedRealitySpeechHandler
 
     public void OnSpeechKeywordRecognized(SpeechEventData eventData)
     {
-        string keyword = eventData.Command.Keyword;
-        Debug.Log($" 语音识别：{keyword}");
+        string keyword = (eventData.Command.Keyword ?? string.Empty).Trim();
+        Debug.Log($"🎙️ 语音识别：{keyword}");
 
         if (server == null)
         {
@@ -32,7 +33,6 @@ public class VoiceCommandRelay : MonoBehaviour, IMixedRealitySpeechHandler
             case "添加":
                 server.AddPoint();
                 break;
-
             case "删除":
                 server.RemovePoint();
                 break;
@@ -40,63 +40,35 @@ public class VoiceCommandRelay : MonoBehaviour, IMixedRealitySpeechHandler
                 server.OnRegister();
                 break;
             case "皮肤":
-                ToggleOpacity("skin", "皮肤");
-                break;
-            case "血肿":
-                ToggleOpacity("skin", "血肿");
+                ToggleNamedChildOpacity("皮肤");
                 break;
             case "通道":
-                ToggleOpacity("skin", "通道");
+                ToggleNamedChildOpacity("通道");
                 break;
-            case "开启":
-                break;
-            case "关闭":
-                Application.Quit();  // ⬅️ 关闭程序
+            case "血肿":
+                ToggleNamedChildOpacity("血肿");
                 break;
             default:
-                Debug.Log(" 未识别命令：" + keyword);
+                Debug.Log("⚠️ 未识别命令：" + keyword);
                 break;
         }
     }
 
-    void ToggleOpacity(string modelName, string childName)
+    void ToggleNamedChildOpacity(string childName)
     {
-        if (server == null) return;
-
-        GameObject model = server.GetModel(modelName);
-        if (model == null)
+        if (server == null)
         {
-            Debug.LogWarning($"⚠️ 模型 {modelName} 未加载");
             return;
         }
 
-        Transform child = model.transform.Find(childName);
-        if (child == null)
+        if (server.ToggleNamedChildOpacity(childName, out float alpha, out string modelFound))
         {
-            Debug.LogWarning($"⚠️ 子对象 {childName} 未找到");
-            return;
+            int percent = (int)Mathf.Round(alpha * 100f);
+            Debug.Log($"✅ {childName} 透明度切换成功: model={modelFound}, alpha={alpha:F2} ({percent}%)");
         }
-
-        var renderer = child.GetComponent<MeshRenderer>();
-        if (renderer == null || renderer.material == null)
-        {
-            Debug.LogWarning($"⚠️ {childName} 上缺失 Renderer 或 Material");
-            return;
-        }
-
-        float currentOpacity = renderer.material.color.a;
-        float newOpacity;
-
-        // 三态切换逻辑：1 → 0.3 → 0 → 1
-        if (currentOpacity > 0.9f)
-            newOpacity = 0.3f;
-        else if (currentOpacity > 0.2f)
-            newOpacity = 0.0f;
         else
-            newOpacity = 1.0f;
-
-        server.SetOpacity(modelName, childName, newOpacity);
+        {
+            Debug.LogWarning($"⚠️ 语音目标未找到: {childName}（请确认子模型命名一致）");
+        }
     }
 }
-
-

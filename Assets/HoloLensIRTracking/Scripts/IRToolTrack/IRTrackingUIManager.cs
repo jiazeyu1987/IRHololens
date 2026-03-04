@@ -25,6 +25,9 @@ public class IRTrackingUIManager : MonoBehaviour
     void Start()
     {
         Debug.Log("IRTrackingUIManager.Start() called");
+        // 允许应用在失去焦点时继续运行（对后台上传/控制命令生效）
+        Application.runInBackground = true;
+        Debug.Log("✅ Application.runInBackground = true");
 
         // 查找现有的 UI 元素
         ipText = FindTextComponent("IPMessage");

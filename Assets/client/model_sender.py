@@ -159,141 +159,21 @@ class HoloLensModelSender:
         self.log_text = scrolledtext.ScrolledText(log_frame, height=10, state="disabled")
         self.log_text.pack(fill="both", expand=True)
 
-        control_frame = ttk.LabelFrame(control_tab, text="标记点与配准控制", padding=10)
-        control_frame.pack(fill="x", padx=5, pady=5)
+        move_tab = ttk.Frame(self.notebook)
+        self.notebook.add(move_tab, text="探针移动")
 
-        self.marker_count_label = ttk.Label(control_frame, text=f"当前标记点个数: {self.marker_count}")
-        self.marker_count_label.grid(row=0, column=0, padx=5, sticky="w")
+        register_frame = ttk.LabelFrame(control_tab, text="配准相关", padding=10)
+        register_frame.pack(fill="x", padx=5, pady=5)
         self.required_points_var = tk.StringVar(value="所需控制点: 未知")
-        self.required_points_label = ttk.Label(control_frame, textvariable=self.required_points_var)
-        self.required_points_label.grid(row=0, column=7, padx=8, pady=2, sticky="w")
-
-        add_point_btn = ttk.Button(
-            control_frame,
-            text="添加标记点",
-            command=self.add_marker_point
-        )
-        add_point_btn.grid(row=0, column=1, padx=5, pady=2)
-
-        remove_point_btn = ttk.Button(
-            control_frame,
-            text="删除标记点",
-            command=self.remove_marker_point
-        )
-        remove_point_btn.grid(row=0, column=2, padx=5, pady=2)
-
-        register_btn = ttk.Button(
-            control_frame,
-            text="配准",
-            command=self.register_points
-        )
-        register_btn.grid(row=0, column=3, padx=5, pady=2)
-
-        close_hl_btn = ttk.Button(
-            control_frame,
-            text="关闭HoloLens",
-            command=self.close_hololens_app
-        )
-        close_hl_btn.grid(row=0, column=4, padx=5, pady=2)
-
-        test_control_btn = ttk.Button(
-            control_frame,
-            text="测试控制回包",
-            command=self.test_control_roundtrip
-        )
-        test_control_btn.grid(row=0, column=5, padx=5, pady=2)
-
-        sync_points_btn = ttk.Button(
-            control_frame,
-            text="同步控制点",
-            command=self.request_points_snapshot
-        )
-        sync_points_btn.grid(row=0, column=6, padx=5, pady=2)
-
-        required_btn = ttk.Button(
-            control_frame,
-            text="读取所需点数",
-            command=self.request_required_points
-        )
-        required_btn.grid(row=0, column=8, padx=5, pady=2)
-
-        models_btn = ttk.Button(
-            control_frame,
-            text="读取模型列表",
-            command=self.request_models_snapshot
-        )
-        models_btn.grid(row=0, column=9, padx=5, pady=2)
-
-        quality_btn = ttk.Button(
-            control_frame,
-            text="读取配准质量",
-            command=self.request_register_quality
-        )
-        quality_btn.grid(row=0, column=10, padx=5, pady=2)
-        ttk.Button(control_frame, text="保存运行状态", command=self.save_runtime_state).grid(row=0, column=11, padx=5, pady=2)
-        ttk.Button(control_frame, text="恢复运行状态", command=self.load_runtime_state).grid(row=0, column=12, padx=5, pady=2)
-        ttk.Label(control_frame, textvariable=self.register_quality_var).grid(row=1, column=6, columnspan=5, padx=8, sticky="w")
-
-        move_up_btn = ttk.Button(
-            control_frame,
-            text="探针上移(+步长)",
-            command=self.move_probe_up
-        )
-        move_up_btn.grid(row=2, column=1, padx=5, pady=2)
-
-        move_down_btn = ttk.Button(
-            control_frame,
-            text="探针下移(-步长)",
-            command=self.move_probe_down
-        )
-        move_down_btn.grid(row=2, column=2, padx=5, pady=2)
-
-        move_left_btn = ttk.Button(
-            control_frame,
-            text="探针左移(-步长)",
-            command=self.move_probe_left
-        )
-        move_left_btn.grid(row=2, column=3, padx=5, pady=2)
-
-        move_right_btn = ttk.Button(
-            control_frame,
-            text="探针右移(+步长)",
-            command=self.move_probe_right
-        )
-        move_right_btn.grid(row=2, column=4, padx=5, pady=2)
-        reset_offset_btn = ttk.Button(
-            control_frame,
-            text="偏移归零",
-            command=self.reset_probe_offset
-        )
-        reset_offset_btn.grid(row=2, column=6, padx=5, pady=2)
-
-        ttk.Label(control_frame, text="移动步长(mm):").grid(row=2, column=0, padx=(5, 2), pady=2, sticky="e")
-        self.move_step_mm_entry = ttk.Entry(control_frame, width=10)
-        self.move_step_mm_entry.insert(0, "1.0")
-        self.move_step_mm_entry.grid(row=2, column=5, padx=2, pady=2, sticky="w")
-        ttk.Button(control_frame, text="1mm", command=lambda: self.set_step_preset(1.0)).grid(row=2, column=7, padx=2, pady=2)
-        ttk.Button(control_frame, text="5mm", command=lambda: self.set_step_preset(5.0)).grid(row=2, column=8, padx=2, pady=2)
-        ttk.Button(control_frame, text="10mm", command=lambda: self.set_step_preset(10.0)).grid(row=2, column=9, padx=2, pady=2)
-        ttk.Label(control_frame, text="坐标系:").grid(row=2, column=10, padx=(5, 2), pady=2, sticky="e")
-        self.move_frame_var = tk.StringVar(value="world")
-        self.move_frame_combo = ttk.Combobox(control_frame, textvariable=self.move_frame_var, values=["world", "local"], width=8, state="readonly")
-        self.move_frame_combo.grid(row=2, column=11, padx=2, pady=2, sticky="w")
-
-        ttk.Label(control_frame, text="X:").grid(row=1, column=0, padx=(5, 2), pady=2, sticky="e")
-        self.point_x_entry = ttk.Entry(control_frame, width=10)
-        self.point_x_entry.insert(0, "0.0")
-        self.point_x_entry.grid(row=1, column=1, padx=2, pady=2, sticky="w")
-
-        ttk.Label(control_frame, text="Y:").grid(row=1, column=2, padx=(5, 2), pady=2, sticky="e")
-        self.point_y_entry = ttk.Entry(control_frame, width=10)
-        self.point_y_entry.insert(0, "0.0")
-        self.point_y_entry.grid(row=1, column=3, padx=2, pady=2, sticky="w")
-
-        ttk.Label(control_frame, text="Z:").grid(row=1, column=4, padx=(5, 2), pady=2, sticky="e")
-        self.point_z_entry = ttk.Entry(control_frame, width=10)
-        self.point_z_entry.insert(0, "0.0")
-        self.point_z_entry.grid(row=1, column=5, padx=2, pady=2, sticky="w")
+        self.required_points_label = ttk.Label(register_frame, textvariable=self.required_points_var)
+        self.required_points_label.grid(row=0, column=0, padx=5, sticky="w")
+        ttk.Label(register_frame, textvariable=self.register_quality_var).grid(row=0, column=1, padx=8, sticky="w")
+        ttk.Button(register_frame, text="读取所需点数", command=self.request_required_points).grid(row=0, column=2, padx=5, pady=2)
+        ttk.Button(register_frame, text="配准", command=self.register_points).grid(row=0, column=3, padx=5, pady=2)
+        ttk.Button(register_frame, text="读取配准质量", command=self.request_register_quality).grid(row=0, column=4, padx=5, pady=2)
+        ttk.Button(register_frame, text="保存运行状态", command=self.save_runtime_state).grid(row=0, column=5, padx=5, pady=2)
+        ttk.Button(register_frame, text="恢复运行状态", command=self.load_runtime_state).grid(row=0, column=6, padx=5, pady=2)
+        ttk.Button(register_frame, text="关闭HoloLens", command=self.close_hololens_app).grid(row=0, column=7, padx=5, pady=2)
 
         points_frame = ttk.LabelFrame(control_tab, text="控制点与模型列表", padding=10)
         points_frame.pack(fill="both", expand=False, padx=10, pady=5)
@@ -303,7 +183,15 @@ class HoloLensModelSender:
         points_right = ttk.Frame(points_frame)
         points_right.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
-        ttk.Label(points_left, text="控制点列表(HoloLens真实坐标)").pack(anchor="w", pady=(0, 4))
+        points_left_header = ttk.Frame(points_left)
+        points_left_header.pack(fill="x", pady=(0, 4))
+        ttk.Label(points_left_header, text="控制点列表(HoloLens真实坐标)").pack(side="left")
+        self.marker_count_label = ttk.Label(points_left_header, text=f"当前标记点个数: {self.marker_count}")
+        self.marker_count_label.pack(side="left", padx=8)
+        ttk.Button(points_left_header, text="添加标记点", command=self.add_marker_point).pack(side="left", padx=2)
+        ttk.Button(points_left_header, text="删除标记点", command=self.remove_marker_point).pack(side="left", padx=2)
+        ttk.Button(points_left_header, text="同步控制点", command=self.request_points_snapshot).pack(side="left", padx=2)
+
         self.points_tree = ttk.Treeview(
             points_left,
             columns=("index", "x", "y", "z"),
@@ -326,7 +214,11 @@ class HoloLensModelSender:
         self.points_tree.pack(side="left", fill="both", expand=True)
         points_scrollbar.pack(side="right", fill="y")
 
-        ttk.Label(points_right, text="模型列表(已上传)").pack(anchor="w", pady=(0, 4))
+        models_top = ttk.Frame(points_right)
+        models_top.pack(fill="x", pady=(0, 4))
+        ttk.Label(models_top, text="模型列表(已上传)").pack(side="left")
+        ttk.Button(models_top, text="读取模型列表", command=self.request_models_snapshot).pack(side="left", padx=8)
+
         models_header = ttk.Frame(points_right)
         models_header.pack(fill="x")
         ttk.Label(models_header, text="模型", width=12).pack(side="left", padx=(0, 4))
@@ -350,6 +242,27 @@ class HoloLensModelSender:
             "<Configure>",
             lambda e: self.models_canvas.itemconfigure(self.models_canvas_window, width=e.width)
         )
+
+        move_frame = ttk.LabelFrame(move_tab, text="探针移动", padding=10)
+        move_frame.pack(fill="x", padx=10, pady=10)
+        ttk.Label(move_frame, text="移动步长(mm):").grid(row=0, column=0, padx=(5, 2), pady=2, sticky="e")
+        self.move_step_mm_entry = ttk.Entry(move_frame, width=10)
+        self.move_step_mm_entry.insert(0, "1.0")
+        self.move_step_mm_entry.grid(row=0, column=1, padx=2, pady=2, sticky="w")
+        ttk.Button(move_frame, text="1mm", command=lambda: self.set_step_preset(1.0)).grid(row=0, column=2, padx=2, pady=2)
+        ttk.Button(move_frame, text="5mm", command=lambda: self.set_step_preset(5.0)).grid(row=0, column=3, padx=2, pady=2)
+        ttk.Button(move_frame, text="10mm", command=lambda: self.set_step_preset(10.0)).grid(row=0, column=4, padx=2, pady=2)
+        ttk.Label(move_frame, text="坐标系:").grid(row=0, column=5, padx=(10, 2), pady=2, sticky="e")
+        self.move_frame_var = tk.StringVar(value="world")
+        self.move_frame_combo = ttk.Combobox(move_frame, textvariable=self.move_frame_var, values=["world", "local"], width=8, state="readonly")
+        self.move_frame_combo.grid(row=0, column=6, padx=2, pady=2, sticky="w")
+
+        ttk.Button(move_frame, text="探针上移(+步长)", command=self.move_probe_up).grid(row=1, column=0, padx=5, pady=6)
+        ttk.Button(move_frame, text="探针下移(-步长)", command=self.move_probe_down).grid(row=1, column=1, padx=5, pady=6)
+        ttk.Button(move_frame, text="探针左移(-步长)", command=self.move_probe_left).grid(row=1, column=2, padx=5, pady=6)
+        ttk.Button(move_frame, text="探针右移(+步长)", command=self.move_probe_right).grid(row=1, column=3, padx=5, pady=6)
+        ttk.Button(move_frame, text="偏移归零", command=self.reset_probe_offset).grid(row=1, column=4, padx=5, pady=6)
+        ttk.Button(move_frame, text="导出探针CSV", command=self.export_probe_state_csv).grid(row=1, column=5, padx=5, pady=6)
 
         control_log_frame = ttk.LabelFrame(control_tab, text="控制日志", padding=10)
         control_log_frame.pack(fill="both", expand=True, padx=10, pady=5)
@@ -1019,7 +932,7 @@ class HoloLensModelSender:
         self.send_control_command("get_required_points", success_callback=self.on_get_required_points_success)
 
     def request_models_snapshot(self):
-        self.send_control_command("get_models", success_callback=self.on_get_models_success)
+        self.send_control_command("get_model_children", success_callback=self.on_get_models_success)
 
     def request_register_quality(self, success_callback=None):
         cb = success_callback or self.on_get_register_quality_success
@@ -1069,13 +982,13 @@ class HoloLensModelSender:
 
     def on_get_models_success(self, response=None):
         if not response:
-            self.control_log("⚠️ get_models 未收到回包")
+            self.control_log("⚠️ get_model_children 未收到回包")
             return
         if not response.get("ok", False):
-            self.control_log(f"⚠️ get_models 失败: {response.get('error', 'unknown')}")
+            self.control_log(f"⚠️ get_model_children 失败: {response.get('error', 'unknown')}")
             return
 
-        raw_models = response.get("models", [])
+        raw_models = response.get("children", response.get("models", []))
         parsed = []
         for m in raw_models:
             if isinstance(m, str):
@@ -1090,8 +1003,12 @@ class HoloLensModelSender:
                 if not name:
                     # 兼容异常数据结构，避免整段 JSON 被显示为模型名
                     continue
+                model_name = str(m.get("model_name", "")).strip()
+                child_name = str(m.get("child_name", "")).strip()
                 parsed.append({
                     "name": name,
+                    "model_name": model_name,
+                    "child_name": child_name,
                     "r": float(m.get("r", 1.0)),
                     "g": float(m.get("g", 1.0)),
                     "b": float(m.get("b", 1.0)),
@@ -1105,6 +1022,8 @@ class HoloLensModelSender:
                     continue
                 parsed.append({
                     "name": name,
+                    "model_name": "",
+                    "child_name": "",
                     "r": 1.0,
                     "g": 1.0,
                     "b": 1.0,
@@ -1115,7 +1034,7 @@ class HoloLensModelSender:
 
         self.model_items = parsed
         self.refresh_models_panel()
-        self.control_log(f"📦 已同步模型列表: {len(parsed)} 个")
+        self.control_log(f"📦 已同步子模型列表: {len(parsed)} 个")
 
     def on_get_register_quality_success(self, response=None):
         if not response:
@@ -1267,6 +1186,8 @@ class HoloLensModelSender:
 
         for idx, item in enumerate(self.model_items):
             name = item["name"]
+            model_name = item.get("model_name", "")
+            child_name = item.get("child_name", "")
             r, g, b = item["r"], item["g"], item["b"]
             opacity_percent = int(item.get("opacity_percent", self.alpha_to_percent(float(item.get("a", 1.0)))))
 
@@ -1284,17 +1205,17 @@ class HoloLensModelSender:
                 activebackground=color_text,
                 relief="raised",
                 bd=1,
-                command=lambda n=name, cr=r, cg=g, cb=b: self.change_model_color(n, cr, cg, cb)
+                command=lambda n=name, mn=model_name, cn=child_name, cr=r, cg=g, cb=b: self.change_model_color(n, mn, cn, cr, cg, cb)
             ).pack(side="left", padx=(0, 4))
             ttk.Button(
                 row,
                 text=f"{opacity_percent}%",
-                command=lambda n=name: self.cycle_model_opacity(n)
+                command=lambda n=name, mn=model_name, cn=child_name: self.cycle_model_opacity(n, mn, cn)
             ).pack(side="left")
 
-    def change_model_color(self, model_name, cur_r, cur_g, cur_b):
+    def change_model_color(self, display_name, model_name, child_name, cur_r, cur_g, cur_b):
         init_rgb = (int(cur_r * 255), int(cur_g * 255), int(cur_b * 255))
-        _, hex_code = colorchooser.askcolor(color=init_rgb, title=f"选择 {model_name} 颜色")
+        _, hex_code = colorchooser.askcolor(color=init_rgb, title=f"选择 {display_name} 颜色")
         if not hex_code:
             return
         hex_code = hex_code.lstrip("#")
@@ -1307,22 +1228,29 @@ class HoloLensModelSender:
             return
 
         for item in self.model_items:
-            if item["name"] == model_name:
+            if item["name"] == display_name:
                 item["r"] = r
                 item["g"] = g
                 item["b"] = b
                 break
         self.refresh_models_panel()
 
-        self.send_control_command(
-            "set_model_color",
-            extra_payload={"model_name": model_name, "colorR": r, "colorG": g, "colorB": b},
-            success_callback=lambda resp: self.on_model_action_done("set_model_color", model_name, resp)
-        )
+        if model_name and child_name:
+            self.send_control_command(
+                "set_child_color",
+                extra_payload={"model_name": model_name, "child_name": child_name, "colorR": r, "colorG": g, "colorB": b},
+                success_callback=lambda resp: self.on_model_action_done("set_child_color", display_name, resp)
+            )
+        else:
+            self.send_control_command(
+                "set_model_color",
+                extra_payload={"model_name": display_name, "colorR": r, "colorG": g, "colorB": b},
+                success_callback=lambda resp: self.on_model_action_done("set_model_color", display_name, resp)
+            )
 
-    def cycle_model_opacity(self, model_name):
+    def cycle_model_opacity(self, display_name, model_name, child_name):
         for item in self.model_items:
-            if item["name"] == model_name:
+            if item["name"] == display_name:
                 curr = int(item.get("opacity_percent", 100))
                 if curr >= 100:
                     nxt = 30
@@ -1335,11 +1263,18 @@ class HoloLensModelSender:
                 break
         self.refresh_models_panel()
 
-        self.send_control_command(
-            "cycle_model_opacity",
-            extra_payload={"model_name": model_name},
-            success_callback=lambda resp: self.on_model_action_done("cycle_model_opacity", model_name, resp)
-        )
+        if model_name and child_name:
+            self.send_control_command(
+                "cycle_child_opacity",
+                extra_payload={"model_name": model_name, "child_name": child_name},
+                success_callback=lambda resp: self.on_model_action_done("cycle_child_opacity", display_name, resp)
+            )
+        else:
+            self.send_control_command(
+                "cycle_model_opacity",
+                extra_payload={"model_name": display_name},
+                success_callback=lambda resp: self.on_model_action_done("cycle_model_opacity", display_name, resp)
+            )
 
     def on_model_action_done(self, action, model_name, response=None):
         if not response:
@@ -1605,7 +1540,10 @@ class HoloLensModelSender:
         if not response.get("ok", False):
             self.control_log(f"⚠️ save_runtime_state 失败: {response.get('error', 'unknown')}")
             return
-        self.control_log(f"💾 运行状态已保存: file={response.get('file', 'n/a')}, points={response.get('points', 0)}")
+        self.control_log(
+            f"💾 运行状态已保存: file={response.get('file', 'n/a')}, "
+            f"points={response.get('points', 0)}, model_files={response.get('model_files', 0)}"
+        )
 
     def on_runtime_state_loaded(self, response=None):
         if not response:
@@ -1614,7 +1552,10 @@ class HoloLensModelSender:
         if not response.get("ok", False):
             self.control_log(f"⚠️ load_runtime_state 失败: {response.get('error', 'unknown')}")
             return
-        self.control_log(f"📂 运行状态已恢复: file={response.get('file', 'n/a')}, points={response.get('points', 0)}")
+        self.control_log(
+            f"📂 运行状态已恢复: file={response.get('file', 'n/a')}, "
+            f"points={response.get('points', 0)}, model_files={response.get('model_files', 0)}"
+        )
         self.request_points_snapshot()
         self.request_probe_state()
         self.request_models_snapshot()

@@ -65,11 +65,34 @@ public class RuntimeModelVisual
 }
 
 [Serializable]
+public class RuntimeChildVisual
+{
+    public string model_name;
+    public string child_name;
+    public float r;
+    public float g;
+    public float b;
+    public float a;
+}
+
+[Serializable]
+public class RuntimeModelFile
+{
+    public string model_name;
+    public string file_name;
+    public string source_path;
+    public string snapshot_name;
+}
+
+[Serializable]
 public class RuntimeState
 {
     public List<float[]> points = new();
     public float[] probe_offset = new float[] { 0f, 0f, 0f };
     public List<RuntimeModelVisual> model_visuals = new();
+    public List<RuntimeChildVisual> child_visuals = new();
+    public List<string> model_files = new();
+    public List<RuntimeModelFile> model_file_entries = new();
     public long saved_ms = 0;
 }
 
@@ -80,6 +103,7 @@ public class ModelReceiverServer : MonoBehaviour
     private const int MainThreadWarnDepth = 100;
     private const int MainThreadRejectDepth = 240;
     private const string RuntimeStateFileName = "runtime_state.json";
+    private const string RuntimeStateModelsDirName = "runtime_state_models";
 
     public int port = 9000;
     public int controlPort = 9100;
@@ -97,6 +121,7 @@ public class ModelReceiverServer : MonoBehaviour
     private readonly object connectionLock = new();
     private readonly object modelInfoLock = new();
     private readonly object loadedModelsLock = new();
+    private readonly object loadedModelPathLock = new();
     private readonly object modelVisualLock = new();
     private readonly object actionStateLock = new();
     private readonly object registerQualityLock = new();
@@ -120,7 +145,10 @@ public class ModelReceiverServer : MonoBehaviour
     private Stack<GameObject> pointStack = new(); // 添加栈结构记录小球
     private GameObject skinModel;
     private Dictionary<string, GameObject> loadedModels = new();
+    private Dictionary<string, string> loadedModelPathCache = new();
     private Dictionary<string, ModelVisualState> modelVisualCache = new();
+    private Dictionary<string, ModelVisualState> pendingModelVisualRestore = new();
+    private Dictionary<string, Dictionary<string, ModelVisualState>> pendingChildVisualRestore = new();
     private Dictionary<string, Dictionary<string, object>> actionStateCache = new();
     private RegisterQualityState registerQualityCache = new RegisterQualityState
     {
@@ -169,6 +197,7 @@ public class ModelReceiverServer : MonoBehaviour
         }
 
         Debug.Log("✅ ModelReceiverServer initialized successfully!");
+        Announce("启动成功");
     }
 
     void VerboseLog(string message)
@@ -187,7 +216,17 @@ public class ModelReceiverServer : MonoBehaviour
         }
     }
 
-    void ListenForConnection()
+    void Announce(string text)
+    {
+#if ENABLE_WINMD_SUPPORT && !UNITY_EDITOR
+        Speak(text);
+        Debug.Log("🔊 Playing voice: " + text);
+#else
+        Debug.Log("🔈 [Voice disabled in Editor] " + text);
+#endif
+    }
+
+    void ListenForConnection() 
     {
         listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
@@ -238,6 +277,7 @@ public class ModelReceiverServer : MonoBehaviour
                 }
 
                 Debug.Log($"✅ File saved: {savePath}");
+                Announce("上传成功");
 
                 if (fileName.EndsWith(".obj"))
                 {
@@ -451,6 +491,10 @@ public class ModelReceiverServer : MonoBehaviour
                     {
                         response = GetModelsResponse();
                     }
+                    else if (command.type == "get_model_children")
+                    {
+                        response = RunOnMainThreadSync(GetModelChildrenResponse);
+                    }
                     else if (command.type == "get_register_quality")
                     {
                         response = GetRegisterQualityResponse();
@@ -490,6 +534,14 @@ public class ModelReceiverServer : MonoBehaviour
                     else if (command.type == "cycle_model_opacity")
                     {
                         response = QueueCycleModelOpacity(command, actionId);
+                    }
+                    else if (command.type == "set_child_color")
+                    {
+                        response = RunOnMainThreadSync(() => SetChildColorResponse(command));
+                    }
+                    else if (command.type == "cycle_child_opacity")
+                    {
+                        response = RunOnMainThreadSync(() => CycleChildOpacityResponse(command));
                     }
                     else if (command.type == "register")
                     {
@@ -704,6 +756,7 @@ public class ModelReceiverServer : MonoBehaviour
             SetRegisterQualitySuccess(requiredCount, rms, maxErr, residuals);
             Debug.Log($"✅ 配准完成：mark/skin 已应用刚体变换, used_points={requiredCount}");
             Debug.Log($"📏 配准误差: rms={rms:F6}m, max={maxErr:F6}m");
+            Announce("配准成功");
         }
         catch (Exception ex)
         {
@@ -1216,6 +1269,62 @@ public class ModelReceiverServer : MonoBehaviour
         };
     }
 
+    Dictionary<string, object> GetModelChildrenResponse()
+    {
+        var children = new List<Dictionary<string, object>>();
+        List<KeyValuePair<string, GameObject>> snapshot;
+        lock (loadedModelsLock)
+        {
+            snapshot = loadedModels.ToList();
+        }
+
+        foreach (var kv in snapshot)
+        {
+            string parent = kv.Key;
+            GameObject model = kv.Value;
+            if (model == null)
+            {
+                continue;
+            }
+            // 主要关心 skin / mark 子模型；如果后续有需要可放开
+            if (!string.Equals(parent, "skin", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parent, "mark", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parent, "marker", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (Transform child in model.transform)
+            {
+                var renderer = child.GetComponent<MeshRenderer>();
+                if (renderer == null || renderer.material == null)
+                {
+                    continue;
+                }
+                var c = renderer.material.color;
+                children.Add(new Dictionary<string, object>
+                {
+                    ["model_name"] = parent,
+                    ["child_name"] = child.name,
+                    ["name"] = $"{parent}/{child.name}",
+                    ["r"] = c.r,
+                    ["g"] = c.g,
+                    ["b"] = c.b,
+                    ["a"] = c.a,
+                    ["opacity_state"] = OpacityStateLabel(c.a),
+                });
+            }
+        }
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_model_children_ack",
+            ["count"] = children.Count,
+            ["children"] = children
+        };
+    }
+
     Dictionary<string, object> GetRegisterQualityResponse()
     {
         RegisterQualityState s;
@@ -1295,7 +1404,7 @@ public class ModelReceiverServer : MonoBehaviour
         var cmds = new List<string>
         {
             "ping","add_point","remove_point","get_points","get_required_points","get_models",
-            "set_model_color","cycle_model_opacity","register","get_register_quality",
+            "get_model_children","set_model_color","cycle_model_opacity","set_child_color","cycle_child_opacity","register","get_register_quality",
             "move_probe_up","move_probe_down","move_probe_left","move_probe_right",
             "get_probe_state","reset_probe_offset","save_runtime_state","load_runtime_state",
             "get_action_status","get_capabilities","get_error_codes","get_health","set_log_enabled","close","quit"
@@ -1590,6 +1699,350 @@ public class ModelReceiverServer : MonoBehaviour
         return Path.Combine(persistentRootPath, RuntimeStateFileName);
     }
 
+    string GetRuntimeStateModelsDirPath()
+    {
+        return Path.Combine(persistentRootPath, RuntimeStateModelsDirName);
+    }
+
+    int SnapshotRuntimeModelFiles(RuntimeState state)
+    {
+        if (state == null)
+        {
+            return 0;
+        }
+        int copied = 0;
+        string snapshotDir = GetRuntimeStateModelsDirPath();
+        Directory.CreateDirectory(snapshotDir);
+        foreach (var oldFile in Directory.GetFiles(snapshotDir))
+        {
+            File.Delete(oldFile);
+        }
+
+        var filesToCopy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string nameTxt = Path.Combine(persistentRootPath, "name.txt");
+        if (File.Exists(nameTxt))
+        {
+            filesToCopy.Add(nameTxt);
+            state.model_file_entries.Add(new RuntimeModelFile
+            {
+                model_name = "name_mapping",
+                file_name = "name.txt",
+                source_path = nameTxt,
+                snapshot_name = "name.txt"
+            });
+        }
+
+        var modelSourceSnapshot = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        lock (loadedModelPathLock)
+        {
+            foreach (var kv in loadedModelPathCache)
+            {
+                modelSourceSnapshot[kv.Key] = kv.Value;
+            }
+        }
+
+        lock (loadedModelsLock)
+        {
+            foreach (var modelName in loadedModels.Keys)
+            {
+                if (string.IsNullOrWhiteSpace(modelName))
+                {
+                    continue;
+                }
+                string resolved = null;
+                if (modelSourceSnapshot.TryGetValue(modelName, out var sourcePath) && File.Exists(sourcePath))
+                {
+                    resolved = sourcePath;
+                }
+                else
+                {
+                    string exact = Path.Combine(persistentRootPath, modelName + ".obj");
+                    if (File.Exists(exact))
+                    {
+                        resolved = exact;
+                    }
+                    else
+                    {
+                        foreach (var candidate in Directory.GetFiles(persistentRootPath, "*.obj"))
+                        {
+                            if (string.Equals(Path.GetFileNameWithoutExtension(candidate), modelName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                resolved = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(resolved) || !File.Exists(resolved))
+                {
+                    continue;
+                }
+
+                filesToCopy.Add(resolved);
+                string fileName = Path.GetFileName(resolved);
+                state.model_file_entries.Add(new RuntimeModelFile
+                {
+                    model_name = modelName,
+                    file_name = fileName,
+                    source_path = resolved,
+                    snapshot_name = fileName
+                });
+            }
+        }
+
+        foreach (var src in filesToCopy)
+        {
+            if (!File.Exists(src))
+            {
+                continue;
+            }
+            string dst = Path.Combine(snapshotDir, Path.GetFileName(src));
+            File.Copy(src, dst, true);
+            state.model_files.Add(Path.GetFileName(src));
+            copied++;
+        }
+        return copied;
+    }
+
+    int RestoreRuntimeModelFiles(RuntimeState state)
+    {
+        if (state == null)
+        {
+            return 0;
+        }
+
+        string snapshotDir = GetRuntimeStateModelsDirPath();
+        int loaded = 0;
+
+        List<RuntimeModelFile> entries;
+        if (state.model_file_entries != null && state.model_file_entries.Count > 0)
+        {
+            entries = state.model_file_entries
+                .Where(e => e != null && !string.IsNullOrWhiteSpace(e.file_name))
+                .OrderBy(e => string.Equals(e.file_name, "name.txt", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ToList();
+        }
+        else
+        {
+            entries = (state.model_files ?? new List<string>())
+                .Where(f => !string.IsNullOrWhiteSpace(f))
+                .Select(f => new RuntimeModelFile
+                {
+                    model_name = Path.GetFileNameWithoutExtension(f).ToLowerInvariant(),
+                    file_name = Path.GetFileName(f),
+                    source_path = string.Empty,
+                    snapshot_name = Path.GetFileName(f),
+                })
+                .OrderBy(e => string.Equals(e.file_name, "name.txt", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ToList();
+        }
+
+        foreach (var entry in entries)
+        {
+            string full = ResolveRuntimeModelFilePath(entry, snapshotDir);
+            if (!File.Exists(full))
+            {
+                Debug.LogWarning($"⚠️ Runtime state model file missing: file={entry.file_name}, source={entry.source_path}, snapshot={entry.snapshot_name}");
+                continue;
+            }
+
+            if (entry.file_name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(Path.GetFileName(entry.file_name), "name.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    skinChildNames.Clear();
+                    skinChildNames.AddRange(File.ReadAllLines(full)
+                        .Where(l => !string.IsNullOrWhiteSpace(l))
+                        .Select(l => l.Trim()));
+                    Debug.Log("📃 name.txt restored with " + skinChildNames.Count + " names.");
+                    loaded++;
+                }
+                continue;
+            }
+
+            if (entry.file_name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
+            {
+                LoadAndShowModel(full, Path.GetFileName(entry.file_name));
+                loaded++;
+            }
+        }
+        return loaded;
+    }
+
+    string ResolveRuntimeModelFilePath(RuntimeModelFile entry, string snapshotDir)
+    {
+        if (entry == null)
+        {
+            return string.Empty;
+        }
+        if (!string.IsNullOrWhiteSpace(entry.source_path) && File.Exists(entry.source_path))
+        {
+            return entry.source_path;
+        }
+
+        string snap = !string.IsNullOrWhiteSpace(entry.snapshot_name)
+            ? Path.Combine(snapshotDir, entry.snapshot_name)
+            : string.Empty;
+        if (!string.IsNullOrWhiteSpace(snap) && File.Exists(snap))
+        {
+            return snap;
+        }
+
+        string byName = Path.Combine(snapshotDir, entry.file_name ?? string.Empty);
+        if (File.Exists(byName))
+        {
+            return byName;
+        }
+        return string.Empty;
+    }
+
+    void CollectRuntimeChildVisuals(RuntimeState state)
+    {
+        if (state == null)
+        {
+            return;
+        }
+        List<KeyValuePair<string, GameObject>> snapshot;
+        lock (loadedModelsLock)
+        {
+            snapshot = loadedModels.ToList();
+        }
+
+        foreach (var kv in snapshot)
+        {
+            string modelName = kv.Key;
+            GameObject model = kv.Value;
+            if (model == null)
+            {
+                continue;
+            }
+            foreach (Transform child in model.transform)
+            {
+                var renderer = child.GetComponent<MeshRenderer>();
+                if (renderer == null || renderer.material == null)
+                {
+                    continue;
+                }
+                Color c = renderer.material.color;
+                state.child_visuals.Add(new RuntimeChildVisual
+                {
+                    model_name = modelName,
+                    child_name = child.name,
+                    r = c.r,
+                    g = c.g,
+                    b = c.b,
+                    a = c.a,
+                });
+            }
+        }
+    }
+
+    void SetPendingVisualRestore(RuntimeState state)
+    {
+        pendingModelVisualRestore.Clear();
+        pendingChildVisualRestore.Clear();
+
+        if (state == null)
+        {
+            return;
+        }
+
+        if (state.model_visuals != null)
+        {
+            foreach (var mv in state.model_visuals)
+            {
+                if (mv == null || string.IsNullOrWhiteSpace(mv.name))
+                {
+                    continue;
+                }
+                pendingModelVisualRestore[mv.name.ToLowerInvariant()] = new ModelVisualState
+                {
+                    r = mv.r,
+                    g = mv.g,
+                    b = mv.b,
+                    a = mv.a,
+                };
+            }
+        }
+
+        if (state.child_visuals != null)
+        {
+            foreach (var cv in state.child_visuals)
+            {
+                if (cv == null || string.IsNullOrWhiteSpace(cv.model_name) || string.IsNullOrWhiteSpace(cv.child_name))
+                {
+                    continue;
+                }
+                string modelName = cv.model_name.ToLowerInvariant();
+                if (!pendingChildVisualRestore.TryGetValue(modelName, out var childMap))
+                {
+                    childMap = new Dictionary<string, ModelVisualState>(StringComparer.OrdinalIgnoreCase);
+                    pendingChildVisualRestore[modelName] = childMap;
+                }
+                childMap[cv.child_name] = new ModelVisualState
+                {
+                    r = cv.r,
+                    g = cv.g,
+                    b = cv.b,
+                    a = cv.a,
+                };
+            }
+        }
+    }
+
+    void ApplyPendingVisualsToModel(string modelName, GameObject model)
+    {
+        if (string.IsNullOrWhiteSpace(modelName) || model == null)
+        {
+            return;
+        }
+        modelName = modelName.ToLowerInvariant();
+
+        if (pendingChildVisualRestore.TryGetValue(modelName, out var childStates))
+        {
+            foreach (var childKv in childStates)
+            {
+                Transform child = model.transform.Find(childKv.Key);
+                if (child == null)
+                {
+                    continue;
+                }
+                var renderer = child.GetComponent<MeshRenderer>();
+                if (renderer == null || renderer.material == null)
+                {
+                    continue;
+                }
+                var st = childKv.Value;
+                var c = renderer.material.color;
+                c.r = st.r;
+                c.g = st.g;
+                c.b = st.b;
+                renderer.material.color = c;
+                if (st.a < 0.999f)
+                {
+                    SetMaterialTransparent(renderer.material, st.a);
+                }
+                else
+                {
+                    SetMaterialOpaque(renderer.material);
+                    c = renderer.material.color;
+                    c.a = 1f;
+                    renderer.material.color = c;
+                }
+            }
+            pendingChildVisualRestore.Remove(modelName);
+        }
+
+        if (pendingModelVisualRestore.TryGetValue(modelName, out var modelState))
+        {
+            ApplyModelColor(modelName, new Color(modelState.r, modelState.g, modelState.b, 1f));
+            ApplyModelOpacity(modelName, modelState.a);
+            pendingModelVisualRestore.Remove(modelName);
+        }
+        RefreshModelVisualCache(modelName);
+    }
+
     Dictionary<string, object> SaveRuntimeStateResponse()
     {
         try
@@ -1621,18 +2074,25 @@ public class ModelReceiverServer : MonoBehaviour
                     });
                 }
             }
+            CollectRuntimeChildVisuals(state);
+            int modelFiles = SnapshotRuntimeModelFiles(state);
             state.saved_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             string path = GetRuntimeStatePath();
             File.WriteAllText(path, JsonConvert.SerializeObject(state, Formatting.Indented), Encoding.UTF8);
             Debug.Log($"💾 Runtime state saved: {path}");
+            Announce("保存状态成功");
             return new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["type"] = "save_runtime_state_ack",
                 ["status"] = "done",
                 ["file"] = path,
-                ["points"] = state.points.Count
+                ["points"] = state.points.Count,
+                ["model_files"] = modelFiles,
+                ["model_visuals"] = state.model_visuals.Count,
+                ["child_visuals"] = state.child_visuals.Count,
+                ["model_file_entries"] = state.model_file_entries.Count
             };
         }
         catch (Exception ex)
@@ -1694,6 +2154,8 @@ public class ModelReceiverServer : MonoBehaviour
                 };
             }
 
+            SetPendingVisualRestore(state);
+
             while (pointStack.Count > 0)
             {
                 var obj = pointStack.Pop();
@@ -1719,25 +2181,30 @@ public class ModelReceiverServer : MonoBehaviour
                 controller.AddManualOffset(new Vector3(state.probe_offset[0], state.probe_offset[1], state.probe_offset[2]));
             }
 
-            if (state.model_visuals != null)
+            int restoredModelFiles = RestoreRuntimeModelFiles(state);
+            // Apply immediately for already loaded models; newly restored models will apply in DelayedLoadModel.
+            List<KeyValuePair<string, GameObject>> loadedSnapshot;
+            lock (loadedModelsLock)
             {
-                foreach (var mv in state.model_visuals)
-                {
-                    if (mv == null || string.IsNullOrWhiteSpace(mv.name)) continue;
-                    ApplyModelColor(mv.name, new Color(mv.r, mv.g, mv.b, 1f));
-                    ApplyModelOpacity(mv.name, mv.a);
-                    RefreshModelVisualCache(mv.name);
-                }
+                loadedSnapshot = loadedModels.ToList();
+            }
+            foreach (var kv in loadedSnapshot)
+            {
+                ApplyPendingVisualsToModel(kv.Key, kv.Value);
             }
 
             Debug.Log($"📂 Runtime state loaded: {path}, points={addedPointCount}");
+            Announce("读取状态成功");
             return new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["type"] = "load_runtime_state_ack",
                 ["status"] = "done",
                 ["file"] = path,
-                ["points"] = addedPointCount
+                ["points"] = addedPointCount,
+                ["model_files"] = restoredModelFiles,
+                ["pending_model_visuals"] = pendingModelVisualRestore.Count,
+                ["pending_child_visual_models"] = pendingChildVisualRestore.Count
             };
         }
         catch (Exception ex)
@@ -1991,6 +2458,7 @@ public class ModelReceiverServer : MonoBehaviour
             Destroy(lastSphere);
             addedPointCount--;
             Debug.Log($"❎ 删除了第 {addedPointCount + 1} 个绿色小球");
+            Announce("删除控制点成功");
             RefreshPointCacheFromStack();
             UpdateInfoMessage();
             return true;
@@ -2057,6 +2525,7 @@ public class ModelReceiverServer : MonoBehaviour
         RefreshPointCacheFromStack();
 
         Debug.Log($"✅ 添加了第 {addedPointCount} 个绿色小球");
+        Announce("添加控制点成功");
         UpdateInfoMessage();
         return true;
     }
@@ -2075,6 +2544,105 @@ public class ModelReceiverServer : MonoBehaviour
     void SpawnGreenSphereAtCube()
     {
         TrySpawnGreenSphereAtCube(out _);
+    }
+
+    MeshRenderer FindChildRenderer(string modelName, string childName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName) || string.IsNullOrWhiteSpace(childName))
+        {
+            return null;
+        }
+        GameObject model = null;
+        lock (loadedModelsLock)
+        {
+            loadedModels.TryGetValue(modelName.ToLowerInvariant(), out model);
+        }
+        if (model == null)
+        {
+            return null;
+        }
+
+        Transform child = model.transform.Find(childName);
+        if (child == null)
+        {
+            return null;
+        }
+        return child.GetComponent<MeshRenderer>();
+    }
+
+    Dictionary<string, object> SetChildColorResponse(HololensCommand command)
+    {
+        string modelName = (command.model_name ?? "").ToLowerInvariant();
+        string childName = command.child_name ?? "";
+        var renderer = FindChildRenderer(modelName, childName);
+        if (renderer == null || renderer.material == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "set_child_color_ack",
+                ["error"] = "child_renderer_not_found",
+                ["model_name"] = modelName,
+                ["child_name"] = childName
+            };
+        }
+        Color c = renderer.material.color;
+        c.r = Mathf.Clamp01(command.colorR);
+        c.g = Mathf.Clamp01(command.colorG);
+        c.b = Mathf.Clamp01(command.colorB);
+        renderer.material.color = c;
+        RefreshModelVisualCache(modelName);
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "set_child_color_ack",
+            ["model_name"] = modelName,
+            ["child_name"] = childName,
+            ["r"] = c.r,
+            ["g"] = c.g,
+            ["b"] = c.b,
+            ["a"] = c.a
+        };
+    }
+
+    Dictionary<string, object> CycleChildOpacityResponse(HololensCommand command)
+    {
+        string modelName = (command.model_name ?? "").ToLowerInvariant();
+        string childName = command.child_name ?? "";
+        var renderer = FindChildRenderer(modelName, childName);
+        if (renderer == null || renderer.material == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "cycle_child_opacity_ack",
+                ["error"] = "child_renderer_not_found",
+                ["model_name"] = modelName,
+                ["child_name"] = childName
+            };
+        }
+        float nextAlpha = NextOpacityAlpha(renderer.material.color.a);
+        if (nextAlpha < 0.999f)
+        {
+            SetMaterialTransparent(renderer.material, nextAlpha);
+        }
+        else
+        {
+            SetMaterialOpaque(renderer.material);
+            var c = renderer.material.color;
+            c.a = 1f;
+            renderer.material.color = c;
+        }
+        RefreshModelVisualCache(modelName);
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "cycle_child_opacity_ack",
+            ["model_name"] = modelName,
+            ["child_name"] = childName,
+            ["a"] = nextAlpha,
+            ["opacity_state"] = OpacityStateLabel(nextAlpha)
+        };
     }
 
     void ApplyModelColor(string modelName, Color targetColor)
@@ -2280,6 +2848,10 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 modelVisualCache.Remove(modelName);
             }
+            lock (loadedModelPathLock)
+            {
+                loadedModelPathCache.Remove(modelName);
+            }
             if (modelName == "mark")
             {
                 ResetRequiredPointsCache();
@@ -2288,13 +2860,6 @@ public class ModelReceiverServer : MonoBehaviour
 
         Debug.Log($"🚀 Starting DelayedLoadModel coroutine for {modelName}");
         StartCoroutine(DelayedLoadModel(path, modelName));
-
-#if ENABLE_WINMD_SUPPORT && !UNITY_EDITOR
-        Speak("模型接收完成");
-        Debug.Log("🔊 Playing voice: 模型接收完成");
-#else
-        Debug.Log("⚠️ Voice synthesis disabled (Editor mode)");
-#endif
     }
 
     IEnumerator DelayedLoadModel(string path, string modelName)
@@ -2336,6 +2901,10 @@ public class ModelReceiverServer : MonoBehaviour
         lock (loadedModelsLock)
         {
             loadedModels[modelName] = model;
+        }
+        lock (loadedModelPathLock)
+        {
+            loadedModelPathCache[modelName] = path;
         }
         Debug.Log($"💾 Model added to loadedModels: {modelName}");
         if (modelName == "mark")
@@ -2434,6 +3003,7 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
 
+        ApplyPendingVisualsToModel(modelName, model);
         RefreshModelVisualCache(modelName);
         // 构建心跳信息缓存
         var childrenInfo = new List<Dictionary<string, object>>();
@@ -2723,6 +3293,59 @@ public class ModelReceiverServer : MonoBehaviour
             return model;
         }
         return null;
+    }
+
+    public bool ToggleNamedChildOpacity(string childName, out float nextAlpha, out string modelNameFound)
+    {
+        nextAlpha = 1.0f;
+        modelNameFound = string.Empty;
+        if (string.IsNullOrWhiteSpace(childName))
+        {
+            return false;
+        }
+
+        string[] parentCandidates = new[] { "skin", "mark", "marker" };
+        foreach (var parentName in parentCandidates)
+        {
+            GameObject parent = GetModel(parentName);
+            if (parent == null)
+            {
+                continue;
+            }
+
+            Transform child = parent.transform.Find(childName);
+            if (child == null)
+            {
+                continue;
+            }
+
+            var renderer = child.GetComponent<MeshRenderer>();
+            if (renderer == null || renderer.material == null)
+            {
+                continue;
+            }
+
+            float currentAlpha = renderer.material.color.a;
+            nextAlpha = NextOpacityAlpha(currentAlpha);
+            if (nextAlpha < 0.999f)
+            {
+                SetMaterialTransparent(renderer.material, nextAlpha);
+            }
+            else
+            {
+                SetMaterialOpaque(renderer.material);
+                var c = renderer.material.color;
+                c.a = 1.0f;
+                renderer.material.color = c;
+            }
+
+            modelNameFound = parentName;
+            RefreshModelVisualCache(parentName);
+            Announce(childName + "模型变化");
+            return true;
+        }
+
+        return false;
     }
 
     // 获取已加载模型的信息

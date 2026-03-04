@@ -7,6 +7,10 @@
 - 📁 批量选择文件夹中的 OBJ 和 TXT 文件
 - 📤 一键发送所有文件到 HoloLens 设备
 - 📊 实时显示发送进度和日志
+- 🧭 控制端支持世界/局部坐标移动与步长预设（1/5/10mm）
+- 📏 配准质量显示 RMS / Max / 每点残差
+- 💾 运行状态保存/恢复（控制点、探针偏移、模型可视参数）
+- 📄 探针三套坐标（raw/offset/display）可导出 CSV
 - 🔌 可配置 IP 地址和端口
 - 📈 显示文件列表和大小信息
 
@@ -25,16 +29,16 @@ sudo apt-get install python3-tk
 
 ### 1. 运行程序
 
-**Windows (推荐):**
-```bash
-双击运行: 启动发送器.bat
-```
-
-**手动运行:**
+**统一入口（推荐）**
 ```bash
 python model_sender.py
-# 或
-python3 model_sender.py
+```
+
+`hololens_obj_sender_gui.py` 现已作为兼容启动器，内部会自动转到 `model_sender.py`，建议后续统一使用 `model_sender.py`。
+
+**Windows (推荐)**
+```bash
+双击运行: 启动发送器.bat
 ```
 
 ### 2. 配置 HoloLens IP 地址
@@ -98,6 +102,35 @@ python3 model_sender.py
 - 端口 9000：文件接收服务
 - 端口 9100：控制命令服务
 - 端口 9200：心跳服务
+- 控制协议版本日志：`Control API v2`（Unity Console 启动时可见）
+
+## 联调建议流程（避免跑错入口）
+
+1. 启动 Unity 场景并确认 Console 出现：
+   - `Control listener thread started on port 9100`
+   - `Control API v2`
+2. 在 PC 端运行：
+   - `python model_sender.py`
+3. 在“设备与连接”点击“连接控制端”，确认状态为“已连接”。
+4. 先在“控制与配准”页点击“读取所需点数/读取模型列表”确认控制链路可用。
+5. 再去“模型上传”页发送 OBJ/TXT。
+
+说明：控制命令是异步 action 模型，客户端日志里“已发送”仅表示入队成功，最终结果以后续 `done/failed` 状态为准。
+控制回包统一字段：`action_id`、`status`、`error_code`、`server_ms`。
+
+## 回归测试脚本
+
+提供最小联调脚本：
+```bash
+python smoke_test_control.py
+```
+
+默认连 `127.0.0.1:9100`，会依次测试 capabilities/health/points/models/move/probe_state 等控制命令。
+
+文件上传链路（9000端口）最小测试：
+```bash
+python smoke_test_upload.py
+```
 
 ## 获取 HoloLens IP 地址
 
@@ -167,7 +200,7 @@ python3 model_sender.py
 2. 启动 HoloLens 应用
    └── 查看 IP 地址显示
 
-3. 运行 model_sender.py
+3. 运行 model_sender.py（统一入口）
    └── 输入 HoloLens IP
    └── 选择 models/ 文件夹
    └── 点击"发送全部文件"

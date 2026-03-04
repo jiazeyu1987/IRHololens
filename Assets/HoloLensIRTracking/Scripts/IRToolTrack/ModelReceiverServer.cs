@@ -23,6 +23,9 @@ using Windows.Media.Core;
 public class HololensCommand
 {
     public string type { get; set; }
+    public string action_id { get; set; }
+    public string move_frame { get; set; }
+    public bool log_enabled { get; set; }
     public string model_name { get; set; }
     public string child_name { get; set; }
     public float opacity { get; set; }
@@ -40,10 +43,43 @@ public class ModelVisualState
     public float a;
 }
 
+public class RegisterQualityState
+{
+    public bool ok;
+    public string message;
+    public int used_points;
+    public float rms_error_m;
+    public float max_error_m;
+    public List<float> residuals_m;
+    public long server_ms;
+}
+
+[Serializable]
+public class RuntimeModelVisual
+{
+    public string name;
+    public float r;
+    public float g;
+    public float b;
+    public float a;
+}
+
+[Serializable]
+public class RuntimeState
+{
+    public List<float[]> points = new();
+    public float[] probe_offset = new float[] { 0f, 0f, 0f };
+    public List<RuntimeModelVisual> model_visuals = new();
+    public long saved_ms = 0;
+}
+
 public class ModelReceiverServer : MonoBehaviour
 {
     private const string ControlApiVersion = "Control API v2";
     private const float ProbeStepMeters = 0.001f;
+    private const int MainThreadWarnDepth = 100;
+    private const int MainThreadRejectDepth = 240;
+    private const string RuntimeStateFileName = "runtime_state.json";
 
     public int port = 9000;
     public int controlPort = 9100;
@@ -62,12 +98,18 @@ public class ModelReceiverServer : MonoBehaviour
     private readonly object modelInfoLock = new();
     private readonly object loadedModelsLock = new();
     private readonly object modelVisualLock = new();
+    private readonly object actionStateLock = new();
+    private readonly object registerQualityLock = new();
     private readonly object probeStateLock = new();
     private readonly object requiredPointsLock = new();
     private readonly object pointCacheLock = new();
     private int controlReqSeq = 0;
+    private int activeFileClientCount = 0;
+    private int activeControlClientCount = 0;
+    private volatile bool verboseControlLogs = true;
     private bool hasProbeStateCache = false;
-    private Vector3 probePosCache = Vector3.zero;
+    private Vector3 probeDisplayPosCache = Vector3.zero;
+    private Vector3 probeRawPosCache = Vector3.zero;
     private Vector3 probeOffsetCache = Vector3.zero;
     private int requiredPointsCache = 0;
     private bool markLoadedCache = false;
@@ -79,6 +121,17 @@ public class ModelReceiverServer : MonoBehaviour
     private GameObject skinModel;
     private Dictionary<string, GameObject> loadedModels = new();
     private Dictionary<string, ModelVisualState> modelVisualCache = new();
+    private Dictionary<string, Dictionary<string, object>> actionStateCache = new();
+    private RegisterQualityState registerQualityCache = new RegisterQualityState
+    {
+        ok = false,
+        message = "not_ready",
+        used_points = 0,
+        rms_error_m = 0f,
+        max_error_m = 0f,
+        residuals_m = new List<float>(),
+        server_ms = 0
+    };
     private Dictionary<string, List<Dictionary<string, object>>> modelInfoCache = new();
     private List<TcpClient> heartbeatClients = new();
 
@@ -89,6 +142,7 @@ public class ModelReceiverServer : MonoBehaviour
 
         persistentRootPath = Application.persistentDataPath;
         UnityMainThreadDispatcher.Instance();
+        LoadRuntimeStateIfExists();
 
         Debug.Log($"📂 Persistent data path: {persistentRootPath}");
 
@@ -117,6 +171,22 @@ public class ModelReceiverServer : MonoBehaviour
         Debug.Log("✅ ModelReceiverServer initialized successfully!");
     }
 
+    void VerboseLog(string message)
+    {
+        if (verboseControlLogs)
+        {
+            Debug.Log(message);
+        }
+    }
+
+    void VerboseWarn(string message)
+    {
+        if (verboseControlLogs)
+        {
+            Debug.LogWarning(message);
+        }
+    }
+
     void ListenForConnection()
     {
         listener = new TcpListener(IPAddress.Any, port);
@@ -131,17 +201,18 @@ public class ModelReceiverServer : MonoBehaviour
     } 
 
     void HandleFileClient(object obj)
-    { 
+    {  
         TcpClient client = obj as TcpClient;
+        Interlocked.Increment(ref activeFileClientCount);
         using (client)
         using (NetworkStream stream = client.GetStream())
-        {
+        { 
             byte[] sizeBuffer = new byte[8];
             while (stream.CanRead && ReadExact(stream, sizeBuffer, 8))
             {
                 if (BitConverter.IsLittleEndian) Array.Reverse(sizeBuffer);
                 long fileSize = BitConverter.ToInt64(sizeBuffer, 0); 
-                 
+                  
                 byte[] nameLenBuffer = new byte[2];
                 if (!ReadExact(stream, nameLenBuffer, 2)) break;
                 ushort nameLength = (ushort)((nameLenBuffer[0] << 8) | nameLenBuffer[1]);
@@ -182,6 +253,7 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
         Debug.Log("🔌 File client disconnected");
+        Interlocked.Decrement(ref activeFileClientCount);
     }
 
     void ListenForControl()
@@ -199,10 +271,11 @@ public class ModelReceiverServer : MonoBehaviour
     void HandleControlClient(object obj)
     {
         TcpClient client = obj as TcpClient;
+        Interlocked.Increment(ref activeControlClientCount);
         try
         {
             string remote = client?.Client?.RemoteEndPoint?.ToString() ?? "unknown";
-            Debug.Log($"🎮 Control client connected: {remote}, thread={Thread.CurrentThread.ManagedThreadId}");
+            VerboseLog($"🎮 Control client connected: {remote}, thread={Thread.CurrentThread.ManagedThreadId}");
             var utf8NoBom = new UTF8Encoding(false);
             using StreamReader reader = new(client.GetStream(), utf8NoBom);
             using StreamWriter writer = new(client.GetStream(), utf8NoBom) { AutoFlush = true };
@@ -212,6 +285,7 @@ public class ModelReceiverServer : MonoBehaviour
                 if (string.IsNullOrEmpty(line)) break;
 
                 string reqId = $"svr-{Interlocked.Increment(ref controlReqSeq)}";
+                string actionId = reqId;
                 try
                 {
                     var rawObj = JObject.Parse(line);
@@ -220,13 +294,18 @@ public class ModelReceiverServer : MonoBehaviour
                     {
                         reqId = rawReqId;
                     }
+                    var rawActionId = rawObj.Value<string>("action_id");
+                    if (!string.IsNullOrWhiteSpace(rawActionId))
+                    {
+                        actionId = rawActionId;
+                    }
                 }
                 catch
                 {
                     // ignore parse here; formal parse below will produce parse_error response
                 }
 
-                Debug.Log($"📝 Control raw line [req_id={reqId}]: {line}");
+                VerboseLog($"📝 Control raw line [req_id={reqId}]: {line}");
                 var cmdWatch = System.Diagnostics.Stopwatch.StartNew();
 
                 {
@@ -243,7 +322,10 @@ public class ModelReceiverServer : MonoBehaviour
                             ["ok"] = false,
                             ["type"] = "parse_error",
                             ["req_id"] = reqId,
-                            ["error"] = ex.Message
+                            ["action_id"] = actionId,
+                            ["status"] = "failed",
+                            ["error"] = "parse_error",
+                            ["error_detail"] = ex.Message
                         };
                     }
 
@@ -254,24 +336,39 @@ public class ModelReceiverServer : MonoBehaviour
                             ["ok"] = false,
                             ["type"] = "invalid_command",
                             ["req_id"] = reqId,
+                            ["action_id"] = actionId,
+                            ["status"] = "failed",
                             ["error"] = "command/type is null"
                         };
                     }
 
                     if (response != null)
                     {
+                        if (!response.ContainsKey("server_ms"))
+                        {
+                            response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        }
+                        if (!response.ContainsKey("status"))
+                        {
+                            response["status"] = "failed";
+                        }
+                        if (!response.ContainsKey("error_code"))
+                        {
+                            response["error_code"] = ResolveErrorCode(response);
+                        }
                         string invalidJson = JsonConvert.SerializeObject(response);
-                        Debug.Log($"📤 Control response: {invalidJson}");
+                        VerboseLog($"📤 Control response: {invalidJson}");
                         writer.WriteLine(invalidJson);
                         continue;
                     }
 
-                    Debug.Log($"🎯 Control command parsed: {command.type}, req_id={reqId}");
+                    VerboseLog($"🎯 Control command parsed: {command.type}, req_id={reqId}");
                     response = new Dictionary<string, object>()
                     {
                         ["ok"] = true,
                         ["type"] = command.type,
-                        ["req_id"] = reqId
+                        ["req_id"] = reqId,
+                        ["action_id"] = actionId
                     };
                     if (command.type == "update_opacity")
                     {
@@ -325,12 +422,12 @@ public class ModelReceiverServer : MonoBehaviour
                     }
                     else if (command.type == "add_point")
                     {
-                        Debug.LogWarning("add point");
-                        response = QueueAddPoint(reqId);
+                        VerboseWarn("add point");
+                        response = QueueAddPoint(actionId);
                     }
                     else if (command.type == "add_test_point")
                     {
-                        Debug.LogWarning("🧪 add_test_point");
+                        VerboseWarn("🧪 add_test_point");
                         UnityMainThreadDispatcher.Instance().Enqueue(() =>
                         {
                             AddTestPointsFromFixedCoords();
@@ -338,12 +435,12 @@ public class ModelReceiverServer : MonoBehaviour
                     }
                     else if (command.type == "remove_point")
                     {
-                        Debug.LogWarning("remove point");
-                        response = QueueRemovePoint(reqId);
+                        VerboseWarn("remove point");
+                        response = QueueRemovePoint(actionId);
                     }
                     else if (command.type == "get_points")
                     {
-                        Debug.LogWarning("get_points");
+                        VerboseWarn("get_points");
                         response = GetPointsResponse();
                     }
                     else if (command.type == "get_required_points")
@@ -354,49 +451,82 @@ public class ModelReceiverServer : MonoBehaviour
                     {
                         response = GetModelsResponse();
                     }
+                    else if (command.type == "get_register_quality")
+                    {
+                        response = GetRegisterQualityResponse();
+                    }
+                    else if (command.type == "get_action_status")
+                    {
+                        response = GetActionStatusResponse(command.action_id);
+                    }
+                    else if (command.type == "get_capabilities")
+                    {
+                        response = GetCapabilitiesResponse();
+                    }
+                    else if (command.type == "get_error_codes")
+                    {
+                        response = GetErrorCodesResponse();
+                    }
+                    else if (command.type == "get_health")
+                    {
+                        response = GetHealthResponse();
+                    }
+                    else if (command.type == "set_log_enabled")
+                    {
+                        response = SetLogEnabledResponse(command.log_enabled);
+                    }
+                    else if (command.type == "save_runtime_state")
+                    {
+                        response = RunOnMainThreadSync(SaveRuntimeStateResponse);
+                    }
+                    else if (command.type == "load_runtime_state")
+                    {
+                        response = RunOnMainThreadSync(LoadRuntimeStateResponse);
+                    }
                     else if (command.type == "set_model_color")
                     {
-                        response = QueueSetModelColor(command, reqId);
+                        response = QueueSetModelColor(command, actionId);
                     }
                     else if (command.type == "cycle_model_opacity")
                     {
-                        response = QueueCycleModelOpacity(command, reqId);
+                        response = QueueCycleModelOpacity(command, actionId);
                     }
                     else if (command.type == "register")
                     {
-                        Debug.LogWarning("register");
-                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
-                        {
-                            HandleRegister();
-                        });
+                        VerboseWarn("register");
+                        response = QueueRegister(actionId);
                     }
                     else if (command.type == "move_probe_up")
                     {
                         float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(0f, stepM, 0f), command.type, reqId, stepM);
+                        response = QueueProbeMove(new Vector3(0f, stepM, 0f), command.type, actionId, stepM, command.move_frame);
                     }
                     else if (command.type == "move_probe_down")
                     {
                         float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(0f, -stepM, 0f), command.type, reqId, stepM);
+                        response = QueueProbeMove(new Vector3(0f, -stepM, 0f), command.type, actionId, stepM, command.move_frame);
                     }
                     else if (command.type == "move_probe_left")
                     {
                         float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(-stepM, 0f, 0f), command.type, reqId, stepM);
+                        response = QueueProbeMove(new Vector3(-stepM, 0f, 0f), command.type, actionId, stepM, command.move_frame);
                     }
                     else if (command.type == "move_probe_right")
                     {
                         float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(stepM, 0f, 0f), command.type, reqId, stepM);
+                        response = QueueProbeMove(new Vector3(stepM, 0f, 0f), command.type, actionId, stepM, command.move_frame);
                     }
                     else if (command.type == "get_probe_state")
                     {
                         response = GetProbeStateResponse();
                     }
+                    else if (command.type == "reset_probe_offset")
+                    {
+                        response = RunOnMainThreadSync(ResetProbeOffsetResponse);
+                    }
                     else if (command.type == "close" || command.type == "quit")
                     {
-                        Debug.LogWarning("close app");
+                        VerboseWarn("close app");
                         UnityMainThreadDispatcher.Instance().Enqueue(() =>
                         {
                             Debug.Log("🛑 Received remote close command, quitting app.");
@@ -405,22 +535,32 @@ public class ModelReceiverServer : MonoBehaviour
                     }
                     else
                     {
-                        Debug.LogWarning($"⚠️ Unknown command type: {command.type}");
+                        VerboseWarn($"⚠️ Unknown command type: {command.type}");
                         response["ok"] = false;
                         response["error"] = "unknown_command";
                     }
 
                     response["req_id"] = reqId;
+                    response["action_id"] = actionId;
                     response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    if (!response.ContainsKey("status"))
+                    {
+                        bool okResp = response.TryGetValue("ok", out var okObj) && Convert.ToBoolean(okObj);
+                        response["status"] = okResp ? "done" : "failed";
+                    }
+                    if (!response.ContainsKey("error_code"))
+                    {
+                        response["error_code"] = ResolveErrorCode(response);
+                    }
                     string responseJson = JsonConvert.SerializeObject(response);
-                    Debug.Log($"📤 Control response [req_id={reqId}]: {responseJson}");
+                    VerboseLog($"📤 Control response [req_id={reqId}]: {responseJson}");
                     writer.WriteLine(responseJson);
                     cmdWatch.Stop();
-                    Debug.Log($"⏱️ Control command done: {command.type}, req_id={reqId}, elapsed={cmdWatch.ElapsedMilliseconds}ms");
+                    VerboseLog($"⏱️ Control command done: {command.type}, req_id={reqId}, elapsed={cmdWatch.ElapsedMilliseconds}ms");
                     continue;
                 }
             }
-            Debug.Log($"🎮 Control client disconnected: {remote}");
+            VerboseLog($"🎮 Control client disconnected: {remote}");
         }
         catch (ThreadAbortException)
         {
@@ -445,6 +585,7 @@ public class ModelReceiverServer : MonoBehaviour
         finally
         {
             client.Close();
+            Interlocked.Decrement(ref activeControlClientCount);
         }
     }
 
@@ -455,12 +596,14 @@ public class ModelReceiverServer : MonoBehaviour
             if (!loadedModels.TryGetValue("mark", out GameObject markModel) || !loadedModels.TryGetValue("skin", out GameObject skinModel))
             {
                 Debug.LogError("❌ register 失败: mark 或 skin 模型未加载");
+                SetRegisterQualityFailed("mark_or_skin_not_loaded");
                 return;
             }
 
             if (markModel == null || skinModel == null)
             {
                 Debug.LogError("❌ register 失败: mark/skin GameObject 为 null");
+                SetRegisterQualityFailed("mark_or_skin_null");
                 return;
             }
 
@@ -468,18 +611,21 @@ public class ModelReceiverServer : MonoBehaviour
             if (requiredCount == 0)
             {
                 Debug.LogError("❌ register 失败: 未找到可用的 mark 控制点（required=0）");
+                SetRegisterQualityFailed("required_points_zero");
                 return;
             }
 
             if (requiredCount < 3)
             {
                 Debug.LogError($"❌ register 失败: 所需点数不足 3（required={requiredCount}），无法解刚体变换");
+                SetRegisterQualityFailed("required_points_lt_3");
                 return;
             }
 
             if (pointStack.Count < requiredCount)
             {
                 Debug.LogWarning($"⚠️ register 跳过: 当前添加的小球数量为 {pointStack.Count}，不足所需 {requiredCount} 个");
+                SetRegisterQualityFailed("insufficient_target_points");
                 return;
             }
 
@@ -498,6 +644,7 @@ public class ModelReceiverServer : MonoBehaviour
                 if (!IsFinite(center))
                 {
                     Debug.LogError($"❌ register 失败: mark 点坐标非法, index={i}, center={center}");
+                    SetRegisterQualityFailed("invalid_source_point");
                     return;
                 }
                 sourcePoints[i] = center;
@@ -508,6 +655,7 @@ public class ModelReceiverServer : MonoBehaviour
             if (latestN.Any(go => go == null))
             {
                 Debug.LogError("❌ register 失败: 目标点中存在已销毁对象，请先同步/重建点");
+                SetRegisterQualityFailed("target_point_destroyed");
                 return;
             }
             Vector3[] targetPoints = latestN.Select(obj => obj.transform.position).ToArray();
@@ -516,17 +664,32 @@ public class ModelReceiverServer : MonoBehaviour
                 if (!IsFinite(targetPoints[i]))
                 {
                     Debug.LogError($"❌ register 失败: 目标点坐标非法, index={i}, pos={targetPoints[i]}");
+                    SetRegisterQualityFailed("invalid_target_point");
                     return;
                 }
                 Debug.Log($"🎯 目标点{i + 1}: {targetPoints[i]}");
             }
 
-            Matrix4x4 transformMatrix = ComputeRigidTransform(sourcePoints.ToList(), targetPoints.ToList());
-            if (!IsFinite(transformMatrix))
+            if (!TryComputeRigidTransformKabsch(sourcePoints, targetPoints, out Matrix4x4 transformMatrix, out string regErr))
             {
-                Debug.LogError("❌ register 失败: 配准矩阵包含 NaN/Inf");
+                Debug.LogError($"❌ register 失败: {regErr}");
+                SetRegisterQualityFailed(regErr);
                 return;
             }
+
+            float sumSq = 0f;
+            float maxErr = 0f;
+            var residuals = new List<float>(requiredCount);
+            for (int i = 0; i < requiredCount; i++)
+            {
+                Vector3 pred = transformMatrix.MultiplyPoint3x4(sourcePoints[i]);
+                float err = Vector3.Distance(pred, targetPoints[i]);
+                residuals.Add(err);
+                sumSq += err * err;
+                if (err > maxErr) maxErr = err;
+                Debug.Log($"📏 residual[{i + 1}]={err:F6}m, pred={pred}, target={targetPoints[i]}");
+            }
+            float rms = Mathf.Sqrt(sumSq / Mathf.Max(requiredCount, 1));
 
             foreach (Transform child in markModel.transform)
             {
@@ -538,11 +701,14 @@ public class ModelReceiverServer : MonoBehaviour
                 child.position = transformMatrix.MultiplyPoint3x4(child.position);
             }
 
+            SetRegisterQualitySuccess(requiredCount, rms, maxErr, residuals);
             Debug.Log($"✅ 配准完成：mark/skin 已应用刚体变换, used_points={requiredCount}");
+            Debug.Log($"📏 配准误差: rms={rms:F6}m, max={maxErr:F6}m");
         }
         catch (Exception ex)
         {
             Debug.LogError($"❌ register 异常: {ex}");
+            SetRegisterQualityFailed("register_exception");
         }
     }
     void AddTestPointsFromFixedCoords()
@@ -653,12 +819,12 @@ public class ModelReceiverServer : MonoBehaviour
     Dictionary<string, object> RunOnMainThreadSync(Func<Dictionary<string, object>> action, int timeoutMs = 15000)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        Debug.Log($"🧵 RunOnMainThreadSync enqueue, timeout={timeoutMs}ms, callerThread={Thread.CurrentThread.ManagedThreadId}");
+        VerboseLog($"🧵 RunOnMainThreadSync enqueue, timeout={timeoutMs}ms, callerThread={Thread.CurrentThread.ManagedThreadId}");
         var done = new ManualResetEvent(false);
         Dictionary<string, object> result = null;
         bool canceled = false;
 
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             if (canceled)
             {
@@ -666,7 +832,7 @@ public class ModelReceiverServer : MonoBehaviour
             }
             try
             {
-                Debug.Log($"🧵 RunOnMainThreadSync execute on main thread, frame={Time.frameCount}");
+                VerboseLog($"🧵 RunOnMainThreadSync execute on main thread, frame={Time.frameCount}");
                 result = action();
             }
             catch (Exception ex)
@@ -682,6 +848,16 @@ public class ModelReceiverServer : MonoBehaviour
                 done.Set();
             }
         });
+        if (!enqueued)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW"
+            };
+        }
 
         if (!done.WaitOne(timeoutMs))
         {
@@ -695,53 +871,158 @@ public class ModelReceiverServer : MonoBehaviour
         }
 
         watch.Stop();
-        Debug.Log($"🧵 RunOnMainThreadSync finished, elapsed={watch.ElapsedMilliseconds}ms");
+        VerboseLog($"🧵 RunOnMainThreadSync finished, elapsed={watch.ElapsedMilliseconds}ms");
         return result ?? new Dictionary<string, object> { ["ok"] = false, ["error"] = "null_result" };
     }
 
-    Dictionary<string, object> QueueProbeMove(Vector3 delta, string cmdType, string reqId, float stepMeters)
+    void UpsertActionState(string actionId, string status, bool ok, string type, string error = null, Dictionary<string, object> extra = null)
     {
-        Debug.Log($"🧭 QueueProbeMove enqueue: cmd={cmdType}, req_id={reqId}, step_m={stepMeters:F6}, delta=({delta.x:F4},{delta.y:F4},{delta.z:F4}), thread={Thread.CurrentThread.ManagedThreadId}");
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        if (string.IsNullOrWhiteSpace(actionId))
+        {
+            return;
+        }
+        var map = new Dictionary<string, object>
+        {
+            ["ok"] = ok,
+            ["status"] = status,
+            ["type"] = type,
+            ["action_id"] = actionId,
+            ["updated_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+        if (!string.IsNullOrWhiteSpace(error))
+        {
+            map["error"] = error;
+        }
+        map["error_code"] = ok ? "E_OK" : ResolveErrorCode(new Dictionary<string, object> { ["ok"] = false, ["error"] = error ?? "" });
+        if (extra != null)
+        {
+            foreach (var kv in extra)
+            {
+                map[kv.Key] = kv.Value;
+            }
+        }
+        lock (actionStateLock)
+        {
+            actionStateCache[actionId] = map;
+        }
+    }
+
+    bool TryGuardMainThreadQueue(string actionId, string ackType, out Dictionary<string, object> rejection)
+    {
+        rejection = null;
+        int depth = UnityMainThreadDispatcher.PendingCount;
+        if (depth >= MainThreadRejectDepth)
+        {
+            UpsertActionState(actionId, "failed", false, ackType, "main_thread_queue_overflow");
+            rejection = new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = ackType,
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+                ["queue_depth"] = depth
+            };
+            return false;
+        }
+
+        if (depth >= MainThreadWarnDepth)
+        {
+            Debug.LogWarning($"⚠️ Main thread queue depth high: {depth}");
+        }
+        return true;
+    }
+
+    Dictionary<string, object> QueueProbeMove(Vector3 delta, string cmdType, string actionId, float stepMeters, string moveFrame)
+    {
+        if (!TryGuardMainThreadQueue(actionId, cmdType + "_ack", out var reject))
+        {
+            return reject;
+        }
+        string frame = NormalizeMoveFrame(moveFrame);
+        UpsertActionState(actionId, "queued", true, cmdType + "_ack", extra: new Dictionary<string, object> { ["step_m"] = stepMeters });
+        VerboseLog($"🧭 QueueProbeMove enqueue: cmd={cmdType}, action_id={actionId}, step_m={stepMeters:F6}, frame={frame}, delta=({delta.x:F4},{delta.y:F4},{delta.z:F4}), thread={Thread.CurrentThread.ManagedThreadId}");
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             try
             {
-                Debug.Log($"🧭 QueueProbeMove executing on main thread: cmd={cmdType}, req_id={reqId}, frame={Time.frameCount}");
-                var r = MoveProbeAndGetResponse(delta, cmdType, stepMeters);
-                r["req_id"] = reqId;
-                Debug.Log($"🧭 Probe move queued exec done: {JsonConvert.SerializeObject(r)}");
+                UpsertActionState(actionId, "running", true, cmdType + "_ack");
+                VerboseLog($"🧭 QueueProbeMove executing on main thread: cmd={cmdType}, action_id={actionId}, frame={Time.frameCount}, frame_type={frame}");
+                var r = MoveProbeAndGetResponse(delta, cmdType, stepMeters, frame);
+                r["action_id"] = actionId;
+                UpsertActionState(actionId, "done", true, cmdType + "_ack", extra: r);
+                VerboseLog($"🧭 Probe move queued exec done: {JsonConvert.SerializeObject(r)}");
             }
             catch (Exception ex)
             {
-                Debug.LogError($"❌ Probe move queued exec failed: cmd={cmdType}, req_id={reqId}, ex={ex}");
+                UpsertActionState(actionId, "failed", false, cmdType + "_ack", ex.Message);
+                Debug.LogError($"❌ Probe move queued exec failed: cmd={cmdType}, action_id={actionId}, ex={ex}");
             }
         });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, cmdType + "_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = cmdType + "_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+            };
+        }
 
         return new Dictionary<string, object>
         {
             ["ok"] = true,
             ["type"] = cmdType + "_ack",
+            ["action_id"] = actionId,
             ["queued"] = true,
-            ["step_m"] = stepMeters
+            ["status"] = "queued",
+            ["step_m"] = stepMeters,
+            ["move_frame"] = frame
         };
     }
 
-    Dictionary<string, object> QueueAddPoint(string reqId)
+    Dictionary<string, object> QueueAddPoint(string actionId)
     {
-        Debug.Log($"📌 QueueAddPoint enqueue: req_id={reqId}");
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        if (!TryGuardMainThreadQueue(actionId, "add_point_ack", out var reject))
+        {
+            return reject;
+        }
+        UpsertActionState(actionId, "queued", true, "add_point_ack");
+        VerboseLog($"📌 QueueAddPoint enqueue: action_id={actionId}");
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             try
             {
+                UpsertActionState(actionId, "running", true, "add_point_ack");
                 var r = AddPointAndGetResponse();
-                r["req_id"] = reqId;
-                Debug.Log($"📌 QueueAddPoint done: {JsonConvert.SerializeObject(r)}");
+                r["action_id"] = actionId;
+                UpsertActionState(actionId, "done", true, "add_point_ack", extra: r);
+                VerboseLog($"📌 QueueAddPoint done: {JsonConvert.SerializeObject(r)}");
             }
             catch (Exception ex)
             {
-                Debug.LogError($"❌ QueueAddPoint failed: req_id={reqId}, ex={ex}");
+                UpsertActionState(actionId, "failed", false, "add_point_ack", ex.Message);
+                Debug.LogError($"❌ QueueAddPoint failed: action_id={actionId}, ex={ex}");
             }
         });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, "add_point_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "add_point_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+            };
+        }
 
         int countSnapshot;
         lock (pointCacheLock)
@@ -752,27 +1033,50 @@ public class ModelReceiverServer : MonoBehaviour
         {
             ["ok"] = true,
             ["type"] = "add_point_ack",
+            ["action_id"] = actionId,
             ["queued"] = true,
+            ["status"] = "queued",
             ["count"] = countSnapshot
         };
     }
 
-    Dictionary<string, object> QueueRemovePoint(string reqId)
+    Dictionary<string, object> QueueRemovePoint(string actionId)
     {
-        Debug.Log($"📌 QueueRemovePoint enqueue: req_id={reqId}");
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        if (!TryGuardMainThreadQueue(actionId, "remove_point_ack", out var reject))
+        {
+            return reject;
+        }
+        UpsertActionState(actionId, "queued", true, "remove_point_ack");
+        VerboseLog($"📌 QueueRemovePoint enqueue: action_id={actionId}");
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             try
             {
+                UpsertActionState(actionId, "running", true, "remove_point_ack");
                 var r = RemovePointAndGetResponse();
-                r["req_id"] = reqId;
-                Debug.Log($"📌 QueueRemovePoint done: {JsonConvert.SerializeObject(r)}");
+                r["action_id"] = actionId;
+                UpsertActionState(actionId, "done", true, "remove_point_ack", extra: r);
+                VerboseLog($"📌 QueueRemovePoint done: {JsonConvert.SerializeObject(r)}");
             }
             catch (Exception ex)
             {
-                Debug.LogError($"❌ QueueRemovePoint failed: req_id={reqId}, ex={ex}");
+                UpsertActionState(actionId, "failed", false, "remove_point_ack", ex.Message);
+                Debug.LogError($"❌ QueueRemovePoint failed: action_id={actionId}, ex={ex}");
             }
         });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, "remove_point_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "remove_point_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+            };
+        }
 
         int countSnapshot;
         lock (pointCacheLock)
@@ -783,7 +1087,9 @@ public class ModelReceiverServer : MonoBehaviour
         {
             ["ok"] = true,
             ["type"] = "remove_point_ack",
+            ["action_id"] = actionId,
             ["queued"] = true,
+            ["status"] = "queued",
             ["count"] = countSnapshot
         };
     }
@@ -910,30 +1216,261 @@ public class ModelReceiverServer : MonoBehaviour
         };
     }
 
-    Dictionary<string, object> QueueSetModelColor(HololensCommand command, string reqId)
+    Dictionary<string, object> GetRegisterQualityResponse()
+    {
+        RegisterQualityState s;
+        lock (registerQualityLock)
+        {
+            s = new RegisterQualityState
+            {
+                ok = registerQualityCache.ok,
+                message = registerQualityCache.message,
+                used_points = registerQualityCache.used_points,
+                rms_error_m = registerQualityCache.rms_error_m,
+                max_error_m = registerQualityCache.max_error_m,
+                residuals_m = new List<float>(registerQualityCache.residuals_m ?? new List<float>()),
+                server_ms = registerQualityCache.server_ms,
+            };
+        }
+        var residuals = new List<Dictionary<string, object>>();
+        for (int i = 0; i < s.residuals_m.Count; i++)
+        {
+            residuals.Add(new Dictionary<string, object>
+            {
+                ["index"] = i + 1,
+                ["residual_m"] = s.residuals_m[i]
+            });
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_register_quality_ack",
+            ["register_ok"] = s.ok,
+            ["message"] = s.message,
+            ["used_points"] = s.used_points,
+            ["rms_error_m"] = s.rms_error_m,
+            ["max_error_m"] = s.max_error_m,
+            ["residuals"] = residuals,
+            ["residual_count"] = residuals.Count,
+            ["quality_server_ms"] = s.server_ms,
+        };
+    }
+
+    Dictionary<string, object> GetActionStatusResponse(string actionId)
+    {
+        if (string.IsNullOrWhiteSpace(actionId))
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "get_action_status_ack",
+                ["status"] = "failed",
+                ["error"] = "action_id_required"
+            };
+        }
+        lock (actionStateLock)
+        {
+            if (actionStateCache.TryGetValue(actionId, out var map))
+            {
+                var resp = new Dictionary<string, object>(map)
+                {
+                    ["ok"] = true,
+                    ["type"] = "get_action_status_ack",
+                    ["action_id"] = actionId
+                };
+                return resp;
+            }
+        }
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_action_status_ack",
+            ["action_id"] = actionId,
+            ["status"] = "unknown"
+        };
+    }
+
+    Dictionary<string, object> GetCapabilitiesResponse()
+    {
+        var cmds = new List<string>
+        {
+            "ping","add_point","remove_point","get_points","get_required_points","get_models",
+            "set_model_color","cycle_model_opacity","register","get_register_quality",
+            "move_probe_up","move_probe_down","move_probe_left","move_probe_right",
+            "get_probe_state","reset_probe_offset","save_runtime_state","load_runtime_state",
+            "get_action_status","get_capabilities","get_error_codes","get_health","set_log_enabled","close","quit"
+        };
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_capabilities_ack",
+            ["api_version"] = ControlApiVersion,
+            ["commands"] = cmds,
+            ["action_statuses"] = new List<string> { "queued", "running", "done", "failed", "unknown" },
+            ["move_frames"] = new List<string> { "world", "local" },
+            ["step_presets_mm"] = new List<float> { 1f, 5f, 10f }
+        };
+    }
+
+    Dictionary<string, object> GetErrorCodesResponse()
+    {
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_error_codes_ack",
+            ["error_codes"] = BuildErrorCodeDictionary()
+        };
+    }
+
+    Dictionary<string, object> GetHealthResponse()
+    {
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "get_health_ack",
+            ["file_listening"] = listener != null,
+            ["control_listening"] = controlListener != null,
+            ["heartbeat_listening"] = heartbeatListener != null,
+            ["active_file_clients"] = Interlocked.CompareExchange(ref activeFileClientCount, 0, 0),
+            ["active_control_clients"] = Interlocked.CompareExchange(ref activeControlClientCount, 0, 0),
+            ["main_thread_queue"] = UnityMainThreadDispatcher.PendingCount,
+            ["log_enabled"] = verboseControlLogs,
+        };
+    }
+
+    Dictionary<string, object> SetLogEnabledResponse(bool enabled)
+    {
+        verboseControlLogs = enabled;
+        Debug.Log($"🧾 Server verbose logs set to: {enabled}");
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "set_log_enabled_ack",
+            ["status"] = "done",
+            ["log_enabled"] = verboseControlLogs,
+        };
+    }
+
+    Dictionary<string, object> BuildErrorCodeDictionary()
+    {
+        return new Dictionary<string, object>
+        {
+            ["E_OK"] = "success",
+            ["E_PARSE_ERROR"] = "json parse failed",
+            ["E_INVALID_COMMAND"] = "command/type is null or unsupported",
+            ["E_UNKNOWN_COMMAND"] = "unsupported command",
+            ["E_ACTION_ID_REQUIRED"] = "get_action_status requires action_id",
+            ["E_MAIN_THREAD_TIMEOUT"] = "main-thread sync timeout",
+            ["E_MAIN_THREAD_QUEUE_OVERFLOW"] = "main-thread queue overflow",
+            ["E_PROBE_CUBE_NOT_FOUND"] = "probe cube missing",
+            ["E_PROBE_CONTROLLER_NOT_FOUND"] = "probe controller missing",
+            ["E_REGISTER_FAILED"] = "register failed",
+            ["E_INTERNAL"] = "internal error"
+        };
+    }
+
+    string ResolveErrorCode(Dictionary<string, object> response)
+    {
+        if (response == null)
+        {
+            return "E_INTERNAL";
+        }
+        bool ok = response.TryGetValue("ok", out var okObj) && Convert.ToBoolean(okObj);
+        if (ok)
+        {
+            return "E_OK";
+        }
+        string err = response.TryGetValue("error", out var errObj) ? (errObj?.ToString() ?? "") : "";
+        if (string.IsNullOrWhiteSpace(err))
+        {
+            return "E_INTERNAL";
+        }
+        if (err.IndexOf("parse", StringComparison.OrdinalIgnoreCase) >= 0) return "E_PARSE_ERROR";
+        if (err.IndexOf("unknown_command", StringComparison.OrdinalIgnoreCase) >= 0) return "E_UNKNOWN_COMMAND";
+        if (err.IndexOf("command/type", StringComparison.OrdinalIgnoreCase) >= 0) return "E_INVALID_COMMAND";
+        if (err.IndexOf("action_id_required", StringComparison.OrdinalIgnoreCase) >= 0) return "E_ACTION_ID_REQUIRED";
+        if (err.IndexOf("main_thread_timeout", StringComparison.OrdinalIgnoreCase) >= 0) return "E_MAIN_THREAD_TIMEOUT";
+        if (err.IndexOf("main_thread_queue_overflow", StringComparison.OrdinalIgnoreCase) >= 0) return "E_MAIN_THREAD_QUEUE_OVERFLOW";
+        if (err.IndexOf("probe_cube_not_found", StringComparison.OrdinalIgnoreCase) >= 0) return "E_PROBE_CUBE_NOT_FOUND";
+        if (err.IndexOf("probe_controller_not_found", StringComparison.OrdinalIgnoreCase) >= 0) return "E_PROBE_CONTROLLER_NOT_FOUND";
+        if (err.IndexOf("register", StringComparison.OrdinalIgnoreCase) >= 0) return "E_REGISTER_FAILED";
+        return "E_INTERNAL";
+    }
+
+    void SetRegisterQualityFailed(string reason)
+    {
+        lock (registerQualityLock)
+        {
+            registerQualityCache.ok = false;
+            registerQualityCache.message = reason;
+            registerQualityCache.used_points = 0;
+            registerQualityCache.rms_error_m = 0f;
+            registerQualityCache.max_error_m = 0f;
+            registerQualityCache.residuals_m = new List<float>();
+            registerQualityCache.server_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    void SetRegisterQualitySuccess(int usedPoints, float rmsErrorM, float maxErrorM, List<float> residualsM)
+    {
+        lock (registerQualityLock)
+        {
+            registerQualityCache.ok = true;
+            registerQualityCache.message = "ok";
+            registerQualityCache.used_points = usedPoints;
+            registerQualityCache.rms_error_m = rmsErrorM;
+            registerQualityCache.max_error_m = maxErrorM;
+            registerQualityCache.residuals_m = residualsM ?? new List<float>();
+            registerQualityCache.server_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    Dictionary<string, object> QueueSetModelColor(HololensCommand command, string actionId)
     {
         string modelName = (command.model_name ?? "").ToLowerInvariant();
         float r = Mathf.Clamp01(command.colorR);
         float g = Mathf.Clamp01(command.colorG);
         float b = Mathf.Clamp01(command.colorB);
 
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        if (!TryGuardMainThreadQueue(actionId, "set_model_color_ack", out var reject))
+        {
+            return reject;
+        }
+        UpsertActionState(actionId, "queued", true, "set_model_color_ack", extra: new Dictionary<string, object> { ["model_name"] = modelName });
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             ApplyModelColor(modelName, new Color(r, g, b, 1f));
             RefreshModelVisualCache(modelName);
-            Debug.Log($"🎨 set_model_color done: model={modelName}, rgb=({r:F3},{g:F3},{b:F3}), req_id={reqId}");
+            UpsertActionState(actionId, "done", true, "set_model_color_ack", extra: new Dictionary<string, object> { ["model_name"] = modelName });
+            Debug.Log($"🎨 set_model_color done: model={modelName}, rgb=({r:F3},{g:F3},{b:F3}), action_id={actionId}");
         });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, "set_model_color_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "set_model_color_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+                ["model_name"] = modelName,
+            };
+        }
 
         return new Dictionary<string, object>
         {
             ["ok"] = true,
             ["type"] = "set_model_color_ack",
+            ["action_id"] = actionId,
             ["queued"] = true,
+            ["status"] = "queued",
             ["model_name"] = modelName,
         };
     }
 
-    Dictionary<string, object> QueueCycleModelOpacity(HololensCommand command, string reqId)
+    Dictionary<string, object> QueueCycleModelOpacity(HololensCommand command, string actionId)
     {
         string modelName = (command.model_name ?? "").ToLowerInvariant();
         float nextAlpha = 1f;
@@ -949,22 +1486,271 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
 
-        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        if (!TryGuardMainThreadQueue(actionId, "cycle_model_opacity_ack", out var reject))
+        {
+            return reject;
+        }
+        UpsertActionState(actionId, "queued", true, "cycle_model_opacity_ack", extra: new Dictionary<string, object> { ["model_name"] = modelName });
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
         {
             ApplyModelOpacity(modelName, nextAlpha);
             RefreshModelVisualCache(modelName);
-            Debug.Log($"🫧 cycle_model_opacity done: model={modelName}, alpha={nextAlpha:F3}, req_id={reqId}");
+            UpsertActionState(actionId, "done", true, "cycle_model_opacity_ack", extra: new Dictionary<string, object> { ["model_name"] = modelName, ["next_alpha"] = nextAlpha, ["opacity_state"] = OpacityStateLabel(nextAlpha) });
+            Debug.Log($"🫧 cycle_model_opacity done: model={modelName}, alpha={nextAlpha:F3}, action_id={actionId}");
         });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, "cycle_model_opacity_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "cycle_model_opacity_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+                ["model_name"] = modelName,
+            };
+        }
 
         return new Dictionary<string, object>
         {
             ["ok"] = true,
             ["type"] = "cycle_model_opacity_ack",
+            ["action_id"] = actionId,
             ["queued"] = true,
+            ["status"] = "queued",
             ["model_name"] = modelName,
             ["next_alpha"] = nextAlpha,
             ["opacity_state"] = OpacityStateLabel(nextAlpha),
         };
+    }
+
+    Dictionary<string, object> QueueRegister(string actionId)
+    {
+        if (!TryGuardMainThreadQueue(actionId, "register_ack", out var reject))
+        {
+            return reject;
+        }
+        UpsertActionState(actionId, "queued", true, "register_ack");
+        Debug.Log($"📌 QueueRegister enqueue: action_id={actionId}");
+        bool enqueued = UnityMainThreadDispatcher.Instance().TryEnqueue(() =>
+        {
+            try
+            {
+                UpsertActionState(actionId, "running", true, "register_ack");
+                HandleRegister();
+                var quality = GetRegisterQualityResponse();
+                var done = new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["type"] = "register_ack",
+                    ["action_id"] = actionId,
+                    ["register_ok"] = quality.TryGetValue("register_ok", out var ro) ? ro : false,
+                    ["message"] = quality.TryGetValue("message", out var msg) ? msg : "",
+                    ["used_points"] = quality.TryGetValue("used_points", out var up) ? up : 0,
+                    ["rms_error_m"] = quality.TryGetValue("rms_error_m", out var rms) ? rms : 0f,
+                    ["max_error_m"] = quality.TryGetValue("max_error_m", out var maxe) ? maxe : 0f,
+                };
+                UpsertActionState(actionId, "done", true, "register_ack", extra: done);
+                Debug.Log($"📌 QueueRegister done: {JsonConvert.SerializeObject(done)}");
+            }
+            catch (Exception ex)
+            {
+                UpsertActionState(actionId, "failed", false, "register_ack", ex.Message);
+                Debug.LogError($"❌ QueueRegister failed: action_id={actionId}, ex={ex}");
+            }
+        });
+        if (!enqueued)
+        {
+            UpsertActionState(actionId, "failed", false, "register_ack", "main_thread_queue_overflow");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "register_ack",
+                ["action_id"] = actionId,
+                ["status"] = "failed",
+                ["error"] = "main_thread_queue_overflow",
+                ["error_code"] = "E_MAIN_THREAD_QUEUE_OVERFLOW",
+            };
+        }
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "register_ack",
+            ["action_id"] = actionId,
+            ["queued"] = true,
+            ["status"] = "queued",
+        };
+    }
+
+    string GetRuntimeStatePath()
+    {
+        return Path.Combine(persistentRootPath, RuntimeStateFileName);
+    }
+
+    Dictionary<string, object> SaveRuntimeStateResponse()
+    {
+        try
+        {
+            var state = new RuntimeState();
+            foreach (var go in pointStack.Reverse())
+            {
+                if (go == null) continue;
+                var p = go.transform.position;
+                state.points.Add(new float[] { p.x, p.y, p.z });
+            }
+
+            GameObject cube = GameObject.Find("V2/Cube");
+            var controller = cube != null ? cube.GetComponentInParent<IRToolTrack.IRToolController>() : null;
+            Vector3 offset = controller != null ? controller.ManualOffset : Vector3.zero;
+            state.probe_offset = new float[] { offset.x, offset.y, offset.z };
+
+            lock (modelVisualLock)
+            {
+                foreach (var kv in modelVisualCache)
+                {
+                    state.model_visuals.Add(new RuntimeModelVisual
+                    {
+                        name = kv.Key,
+                        r = kv.Value.r,
+                        g = kv.Value.g,
+                        b = kv.Value.b,
+                        a = kv.Value.a
+                    });
+                }
+            }
+            state.saved_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            string path = GetRuntimeStatePath();
+            File.WriteAllText(path, JsonConvert.SerializeObject(state, Formatting.Indented), Encoding.UTF8);
+            Debug.Log($"💾 Runtime state saved: {path}");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["type"] = "save_runtime_state_ack",
+                ["status"] = "done",
+                ["file"] = path,
+                ["points"] = state.points.Count
+            };
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"❌ Save runtime state failed: {ex}");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "save_runtime_state_ack",
+                ["status"] = "failed",
+                ["error"] = "save_runtime_state_failed"
+            };
+        }
+    }
+
+    Dictionary<string, object> LoadRuntimeStateResponse()
+    {
+        return LoadRuntimeStateCore(true);
+    }
+
+    void LoadRuntimeStateIfExists()
+    {
+        var resp = LoadRuntimeStateCore(false);
+        if (resp.TryGetValue("ok", out var okObj) && Convert.ToBoolean(okObj))
+        {
+            Debug.Log("✅ Runtime state auto-loaded");
+        }
+    }
+
+    Dictionary<string, object> LoadRuntimeStateCore(bool explicitCall)
+    {
+        string path = GetRuntimeStatePath();
+        if (!File.Exists(path))
+        {
+            if (explicitCall)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["type"] = "load_runtime_state_ack",
+                    ["status"] = "failed",
+                    ["error"] = "runtime_state_not_found"
+                };
+            }
+            return new Dictionary<string, object> { ["ok"] = false, ["error"] = "runtime_state_not_found" };
+        }
+
+        try
+        {
+            var state = JsonConvert.DeserializeObject<RuntimeState>(File.ReadAllText(path, Encoding.UTF8));
+            if (state == null)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["type"] = "load_runtime_state_ack",
+                    ["status"] = "failed",
+                    ["error"] = "runtime_state_parse_failed"
+                };
+            }
+
+            while (pointStack.Count > 0)
+            {
+                var obj = pointStack.Pop();
+                if (obj != null) Destroy(obj);
+            }
+            addedPointCount = 0;
+            if (state.points != null)
+            {
+                foreach (var arr in state.points)
+                {
+                    if (arr == null || arr.Length < 3) continue;
+                    TrySpawnGreenSphereAtPosition(new Vector3(arr[0], arr[1], arr[2]), out _);
+                }
+            }
+            RefreshPointCacheFromStack();
+            UpdateInfoMessage();
+
+            GameObject cube = GameObject.Find("V2/Cube");
+            var controller = cube != null ? cube.GetComponentInParent<IRToolTrack.IRToolController>() : null;
+            if (controller != null && state.probe_offset != null && state.probe_offset.Length >= 3)
+            {
+                controller.ResetManualOffset();
+                controller.AddManualOffset(new Vector3(state.probe_offset[0], state.probe_offset[1], state.probe_offset[2]));
+            }
+
+            if (state.model_visuals != null)
+            {
+                foreach (var mv in state.model_visuals)
+                {
+                    if (mv == null || string.IsNullOrWhiteSpace(mv.name)) continue;
+                    ApplyModelColor(mv.name, new Color(mv.r, mv.g, mv.b, 1f));
+                    ApplyModelOpacity(mv.name, mv.a);
+                    RefreshModelVisualCache(mv.name);
+                }
+            }
+
+            Debug.Log($"📂 Runtime state loaded: {path}, points={addedPointCount}");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["type"] = "load_runtime_state_ack",
+                ["status"] = "done",
+                ["file"] = path,
+                ["points"] = addedPointCount
+            };
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"❌ Load runtime state failed: {ex}");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "load_runtime_state_ack",
+                ["status"] = "failed",
+                ["error"] = "load_runtime_state_failed"
+            };
+        }
     }
 
     int GetRequiredPointCount()
@@ -1031,9 +1817,15 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 ["ok"] = true,
                 ["type"] = "get_probe_state_ack",
-                ["x"] = probePosCache.x,
-                ["y"] = probePosCache.y,
-                ["z"] = probePosCache.z,
+                ["x"] = probeDisplayPosCache.x,
+                ["y"] = probeDisplayPosCache.y,
+                ["z"] = probeDisplayPosCache.z,
+                ["display_x"] = probeDisplayPosCache.x,
+                ["display_y"] = probeDisplayPosCache.y,
+                ["display_z"] = probeDisplayPosCache.z,
+                ["raw_x"] = probeRawPosCache.x,
+                ["raw_y"] = probeRawPosCache.y,
+                ["raw_z"] = probeRawPosCache.z,
                 ["offset_x"] = probeOffsetCache.x,
                 ["offset_y"] = probeOffsetCache.y,
                 ["offset_z"] = probeOffsetCache.z
@@ -1041,7 +1833,63 @@ public class ModelReceiverServer : MonoBehaviour
         }
     }
 
-    Dictionary<string, object> MoveProbeAndGetResponse(Vector3 delta, string cmdType, float stepMeters)
+    Dictionary<string, object> ResetProbeOffsetResponse()
+    {
+        GameObject cube = GameObject.Find("V2/Cube");
+        if (cube == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "reset_probe_offset_ack",
+                ["status"] = "failed",
+                ["error"] = "probe_cube_not_found",
+            };
+        }
+        var controller = cube.GetComponentInParent<IRToolTrack.IRToolController>();
+        if (controller == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = "reset_probe_offset_ack",
+                ["status"] = "failed",
+                ["error"] = "probe_controller_not_found",
+            };
+        }
+
+        controller.ResetManualOffset();
+        Vector3 display = cube.transform.position;
+        Vector3 raw = display;
+        UpdateProbeStateCache(raw, display, Vector3.zero, "reset_probe_offset");
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["type"] = "reset_probe_offset_ack",
+            ["status"] = "done",
+            ["raw_x"] = raw.x,
+            ["raw_y"] = raw.y,
+            ["raw_z"] = raw.z,
+            ["display_x"] = display.x,
+            ["display_y"] = display.y,
+            ["display_z"] = display.z,
+            ["offset_x"] = 0f,
+            ["offset_y"] = 0f,
+            ["offset_z"] = 0f,
+        };
+    }
+
+    string NormalizeMoveFrame(string moveFrame)
+    {
+        string frame = (moveFrame ?? "").Trim().ToLowerInvariant();
+        if (frame == "local")
+        {
+            return "local";
+        }
+        return "world";
+    }
+
+    Dictionary<string, object> MoveProbeAndGetResponse(Vector3 delta, string cmdType, float stepMeters, string moveFrame)
     {
         GameObject cube = GameObject.Find("V2/Cube");
         if (cube == null)
@@ -1054,6 +1902,12 @@ public class ModelReceiverServer : MonoBehaviour
             };
         }
 
+        Vector3 frameDelta = delta;
+        if (NormalizeMoveFrame(moveFrame) == "local")
+        {
+            frameDelta = cube.transform.TransformVector(delta);
+        }
+
         Vector3 before = cube.transform.position;
         Vector3 reportedAfter = before;
         Vector3 finalOffset = Vector3.zero;
@@ -1061,24 +1915,25 @@ public class ModelReceiverServer : MonoBehaviour
         if (controller != null)
         {
             Vector3 offsetBefore = controller.ManualOffset;
-            controller.AddManualOffset(delta);
+            controller.AddManualOffset(frameDelta);
             Vector3 offsetAfter = controller.ManualOffset;
             finalOffset = offsetAfter;
             // 立即可视化位移，避免等待追踪帧更新时用户看不到移动
-            controller.transform.position += delta;
+            controller.transform.position += frameDelta;
             reportedAfter = cube.transform.position;
             Debug.Log($"🧭 Probe offset updated via IRToolController: before=({offsetBefore.x:F4},{offsetBefore.y:F4},{offsetBefore.z:F4}), after=({offsetAfter.x:F4},{offsetAfter.y:F4},{offsetAfter.z:F4})");
         }
         else
         {
-            cube.transform.position += delta;
+            cube.transform.position += frameDelta;
             reportedAfter = cube.transform.position;
             finalOffset = Vector3.zero;
             Debug.Log("🧭 Probe moved directly because IRToolController not found in parent");
         }
 
-        Debug.Log($"🧭 Probe moved {cmdType}: ({before.x:F4},{before.y:F4},{before.z:F4}) -> ({reportedAfter.x:F4},{reportedAfter.y:F4},{reportedAfter.z:F4}), actualCube=({cube.transform.position.x:F4},{cube.transform.position.y:F4},{cube.transform.position.z:F4})");
-        UpdateProbeStateCache(reportedAfter, finalOffset, cmdType);
+        Vector3 rawPos = reportedAfter - finalOffset;
+        Debug.Log($"🧭 Probe moved {cmdType}[{NormalizeMoveFrame(moveFrame)}]: ({before.x:F4},{before.y:F4},{before.z:F4}) -> ({reportedAfter.x:F4},{reportedAfter.y:F4},{reportedAfter.z:F4}), actualCube=({cube.transform.position.x:F4},{cube.transform.position.y:F4},{cube.transform.position.z:F4})");
+        UpdateProbeStateCache(rawPos, reportedAfter, finalOffset, cmdType);
 
         return new Dictionary<string, object>
         {
@@ -1087,7 +1942,17 @@ public class ModelReceiverServer : MonoBehaviour
             ["x"] = reportedAfter.x,
             ["y"] = reportedAfter.y,
             ["z"] = reportedAfter.z,
-            ["step_m"] = stepMeters
+            ["display_x"] = reportedAfter.x,
+            ["display_y"] = reportedAfter.y,
+            ["display_z"] = reportedAfter.z,
+            ["raw_x"] = rawPos.x,
+            ["raw_y"] = rawPos.y,
+            ["raw_z"] = rawPos.z,
+            ["offset_x"] = finalOffset.x,
+            ["offset_y"] = finalOffset.y,
+            ["offset_z"] = finalOffset.z,
+            ["step_m"] = stepMeters,
+            ["move_frame"] = NormalizeMoveFrame(moveFrame)
         };
     }
 
@@ -1104,15 +1969,16 @@ public class ModelReceiverServer : MonoBehaviour
         return mm / 1000f;
     }
 
-    void UpdateProbeStateCache(Vector3 pos, Vector3 offset, string source)
+    void UpdateProbeStateCache(Vector3 rawPos, Vector3 displayPos, Vector3 offset, string source)
     {
         lock (probeStateLock)
         {
-            probePosCache = pos;
+            probeRawPosCache = rawPos;
+            probeDisplayPosCache = displayPos;
             probeOffsetCache = offset;
             hasProbeStateCache = true;
         }
-        Debug.Log($"🧭 Probe cache updated ({source}): pos=({pos.x:F4},{pos.y:F4},{pos.z:F4}), offset=({offset.x:F4},{offset.y:F4},{offset.z:F4})");
+        Debug.Log($"🧭 Probe cache updated ({source}): raw=({rawPos.x:F4},{rawPos.y:F4},{rawPos.z:F4}), display=({displayPos.x:F4},{displayPos.y:F4},{displayPos.z:F4}), offset=({offset.x:F4},{offset.y:F4},{offset.z:F4})");
     }
 
     bool TryRemoveLastGreenSphere(out Vector3 removedPos)
@@ -1166,10 +2032,19 @@ public class ModelReceiverServer : MonoBehaviour
             return false;
         }
 
+        return TrySpawnGreenSphereAtPosition(cube.transform.position, out spawnedPos);
+    }
+
+    bool TrySpawnGreenSphereAtPosition(Vector3 position, out Vector3 spawnedPos)
+    {
+        spawnedPos = position;
+        if (!IsFinite(position))
+        {
+            return false;
+        }
         GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-        sphere.transform.position = cube.transform.position;
+        sphere.transform.position = position;
         sphere.transform.localScale = Vector3.one * 0.01f;
-        spawnedPos = sphere.transform.position;
 
         Renderer renderer = sphere.GetComponent<Renderer>();
         if (renderer != null)
@@ -1659,70 +2534,120 @@ public class ModelReceiverServer : MonoBehaviour
     }
 
 
-    Matrix4x4 ComputeRigidTransform(List<Vector3> srcPoints, List<Vector3> dstPoints)
+    bool TryComputeRigidTransformKabsch(IReadOnlyList<Vector3> srcPoints, IReadOnlyList<Vector3> dstPoints, out Matrix4x4 result, out string error)
     {
+        result = Matrix4x4.identity;
+        error = null;
+
+        if (srcPoints == null || dstPoints == null)
+        {
+            error = "null_points";
+            return false;
+        }
         if (srcPoints.Count != dstPoints.Count || srcPoints.Count < 3)
         {
-            Debug.LogError("❌ 点数不一致或不足 3 个点，无法计算配准");
-            return Matrix4x4.identity;
+            error = "point_count_invalid";
+            return false;
         }
 
-        int N = srcPoints.Count;
-
-        // 1. 计算质心
+        int n = srcPoints.Count;
         Vector3 srcCentroid = Vector3.zero;
         Vector3 dstCentroid = Vector3.zero;
-        for (int i = 0; i < N; i++)
+        for (int i = 0; i < n; i++)
         {
             srcCentroid += srcPoints[i];
             dstCentroid += dstPoints[i];
         }
-        srcCentroid /= N;
-        dstCentroid /= N;
+        srcCentroid /= n;
+        dstCentroid /= n;
 
-        // 2. 去中心化
-        List<Vector3> srcCentered = srcPoints.Select(p => p - srcCentroid).ToList();
-        List<Vector3> dstCentered = dstPoints.Select(p => p - dstCentroid).ToList();
+        float sxx = 0f, sxy = 0f, sxz = 0f;
+        float syx = 0f, syy = 0f, syz = 0f;
+        float szx = 0f, szy = 0f, szz = 0f;
 
-        // 3. 构建协方差矩阵 H（3x3）
-        float[,] H = new float[3, 3];
-        for (int i = 0; i < N; i++)
+        for (int i = 0; i < n; i++)
         {
-            Vector3 a = srcCentered[i];
-            Vector3 b = dstCentered[i];
+            Vector3 a = srcPoints[i] - srcCentroid;
+            Vector3 b = dstPoints[i] - dstCentroid;
 
-            H[0, 0] += a.x * b.x; H[0, 1] += a.x * b.y; H[0, 2] += a.x * b.z;
-            H[1, 0] += a.y * b.x; H[1, 1] += a.y * b.y; H[1, 2] += a.y * b.z;
-            H[2, 0] += a.z * b.x; H[2, 1] += a.z * b.y; H[2, 2] += a.z * b.z;
+            sxx += a.x * b.x; sxy += a.x * b.y; sxz += a.x * b.z;
+            syx += a.y * b.x; syy += a.y * b.y; syz += a.y * b.z;
+            szx += a.z * b.x; szy += a.z * b.y; szz += a.z * b.z;
         }
 
-        // 4. 构造 Matrix4x4 类型矩阵（只用前三行列）
-        Matrix4x4 Hmat = Matrix4x4.identity;
-        for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 3; c++)
-                Hmat[r, c] = H[r, c];
-
-        // 5. 从协方差矩阵估计旋转
-        // 使用 a0->a1 与 b0->b1 的方向对齐估算旋转
-        Vector3 aDir = srcCentered[1] - srcCentered[0];
-        Vector3 bDir = dstCentered[1] - dstCentered[0];
-        Quaternion rotation = Quaternion.identity;
-        if (aDir.sqrMagnitude > 1e-10f && bDir.sqrMagnitude > 1e-10f)
+        float trace = sxx + syy + szz;
+        if (Mathf.Abs(trace) < 1e-9f)
         {
-            rotation = Quaternion.FromToRotation(aDir, bDir);
-        }
-        else
-        {
-            Debug.LogWarning("⚠️ register: 点集方向向量过小，旋转退化为单位四元数");
+            error = "covariance_degenerate";
+            return false;
         }
 
-        // 6. 平移向量 t = dstCentroid - R * srcCentroid
+        float[,] nMat = new float[4, 4];
+        nMat[0, 0] = trace;
+        nMat[0, 1] = syz - szy;
+        nMat[0, 2] = szx - sxz;
+        nMat[0, 3] = sxy - syx;
+
+        nMat[1, 0] = syz - szy;
+        nMat[1, 1] = sxx - syy - szz;
+        nMat[1, 2] = sxy + syx;
+        nMat[1, 3] = szx + sxz;
+
+        nMat[2, 0] = szx - sxz;
+        nMat[2, 1] = sxy + syx;
+        nMat[2, 2] = -sxx + syy - szz;
+        nMat[2, 3] = syz + szy;
+
+        nMat[3, 0] = sxy - syx;
+        nMat[3, 1] = szx + sxz;
+        nMat[3, 2] = syz + szy;
+        nMat[3, 3] = -sxx - syy + szz;
+
+        Vector4 q = new Vector4(1f, 0f, 0f, 0f);
+        for (int iter = 0; iter < 32; iter++)
+        {
+            Vector4 nq = new Vector4(
+                nMat[0, 0] * q.x + nMat[0, 1] * q.y + nMat[0, 2] * q.z + nMat[0, 3] * q.w,
+                nMat[1, 0] * q.x + nMat[1, 1] * q.y + nMat[1, 2] * q.z + nMat[1, 3] * q.w,
+                nMat[2, 0] * q.x + nMat[2, 1] * q.y + nMat[2, 2] * q.z + nMat[2, 3] * q.w,
+                nMat[3, 0] * q.x + nMat[3, 1] * q.y + nMat[3, 2] * q.z + nMat[3, 3] * q.w
+            );
+            float mag = nq.magnitude;
+            if (mag < 1e-9f)
+            {
+                error = "svd_power_iteration_failed";
+                return false;
+            }
+            q = nq / mag;
+        }
+
+        Quaternion rotation = new Quaternion(q.y, q.z, q.w, q.x);
+        float rotNormSq = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
+        if (rotNormSq < 1e-12f)
+        {
+            error = "rotation_invalid";
+            return false;
+        }
+        rotation = Quaternion.Normalize(rotation);
+
         Vector3 translation = dstCentroid - rotation * srcCentroid;
+        result = Matrix4x4.TRS(translation, rotation, Vector3.one);
 
-        // 7. 构造刚体变换矩阵
-        Matrix4x4 result = Matrix4x4.TRS(translation, rotation, Vector3.one);
+        if (!IsFinite(result))
+        {
+            error = "invalid_transform_matrix";
+            return false;
+        }
+        return true;
+    }
 
-        return result;
+    Matrix4x4 ComputeRigidTransform(List<Vector3> srcPoints, List<Vector3> dstPoints)
+    {
+        if (TryComputeRigidTransformKabsch(srcPoints, dstPoints, out Matrix4x4 m, out _))
+        {
+            return m;
+        }
+        return Matrix4x4.identity;
     }
 
     bool IsFinite(Vector3 v)
@@ -1818,6 +2743,14 @@ public class ModelReceiverServer : MonoBehaviour
 
     void OnApplicationQuit()
     {
+        try
+        {
+            SaveRuntimeStateResponse();
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("⚠️ Save runtime state on quit failed: " + ex.Message);
+        }
         listener?.Stop();
         controlListener?.Stop();
         heartbeatListener?.Stop();

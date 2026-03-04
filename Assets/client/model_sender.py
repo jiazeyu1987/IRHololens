@@ -10,6 +10,7 @@ import struct
 import threading
 import json
 import time
+import csv
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, colorchooser
@@ -36,6 +37,7 @@ class HoloLensModelSender:
         self.control_points = []
         self.model_items = []
         self.required_points = 0
+        self.register_quality_var = tk.StringVar(value="配准质量: 未知")
         self.control_sock = None
         self.control_reader = None
         self.control_writer = None
@@ -43,6 +45,10 @@ class HoloLensModelSender:
         self.control_lock = threading.Lock()
         self.control_req_lock = threading.Lock()
         self.control_req_seq = 0
+        self.probe_state_history = []
+        self.client_log_enabled_var = tk.BooleanVar(value=True)
+        self.health_polling = False
+        self.health_var = tk.StringVar(value="健康状态: 未连接")
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -87,6 +93,13 @@ class HoloLensModelSender:
         disconnect_btn = ttk.Button(ip_frame, text="断开控制端", command=self.disconnect_control)
         disconnect_btn.grid(row=0, column=9, padx=5)
         ttk.Label(ip_frame, textvariable=self.control_state_var).grid(row=0, column=10, padx=10, sticky="w")
+        ttk.Checkbutton(
+            ip_frame,
+            text="日志开关(前后端)",
+            variable=self.client_log_enabled_var,
+            command=self.on_toggle_log_switch
+        ).grid(row=1, column=0, columnspan=4, padx=5, pady=(6, 0), sticky="w")
+        ttk.Label(ip_frame, textvariable=self.health_var).grid(row=1, column=4, columnspan=7, padx=5, pady=(6, 0), sticky="w")
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=5)
@@ -211,6 +224,16 @@ class HoloLensModelSender:
         )
         models_btn.grid(row=0, column=9, padx=5, pady=2)
 
+        quality_btn = ttk.Button(
+            control_frame,
+            text="读取配准质量",
+            command=self.request_register_quality
+        )
+        quality_btn.grid(row=0, column=10, padx=5, pady=2)
+        ttk.Button(control_frame, text="保存运行状态", command=self.save_runtime_state).grid(row=0, column=11, padx=5, pady=2)
+        ttk.Button(control_frame, text="恢复运行状态", command=self.load_runtime_state).grid(row=0, column=12, padx=5, pady=2)
+        ttk.Label(control_frame, textvariable=self.register_quality_var).grid(row=1, column=6, columnspan=5, padx=8, sticky="w")
+
         move_up_btn = ttk.Button(
             control_frame,
             text="探针上移(+步长)",
@@ -238,11 +261,24 @@ class HoloLensModelSender:
             command=self.move_probe_right
         )
         move_right_btn.grid(row=2, column=4, padx=5, pady=2)
+        reset_offset_btn = ttk.Button(
+            control_frame,
+            text="偏移归零",
+            command=self.reset_probe_offset
+        )
+        reset_offset_btn.grid(row=2, column=6, padx=5, pady=2)
 
         ttk.Label(control_frame, text="移动步长(mm):").grid(row=2, column=0, padx=(5, 2), pady=2, sticky="e")
         self.move_step_mm_entry = ttk.Entry(control_frame, width=10)
         self.move_step_mm_entry.insert(0, "1.0")
         self.move_step_mm_entry.grid(row=2, column=5, padx=2, pady=2, sticky="w")
+        ttk.Button(control_frame, text="1mm", command=lambda: self.set_step_preset(1.0)).grid(row=2, column=7, padx=2, pady=2)
+        ttk.Button(control_frame, text="5mm", command=lambda: self.set_step_preset(5.0)).grid(row=2, column=8, padx=2, pady=2)
+        ttk.Button(control_frame, text="10mm", command=lambda: self.set_step_preset(10.0)).grid(row=2, column=9, padx=2, pady=2)
+        ttk.Label(control_frame, text="坐标系:").grid(row=2, column=10, padx=(5, 2), pady=2, sticky="e")
+        self.move_frame_var = tk.StringVar(value="world")
+        self.move_frame_combo = ttk.Combobox(control_frame, textvariable=self.move_frame_var, values=["world", "local"], width=8, state="readonly")
+        self.move_frame_combo.grid(row=2, column=11, padx=2, pady=2, sticky="w")
 
         ttk.Label(control_frame, text="X:").grid(row=1, column=0, padx=(5, 2), pady=2, sticky="e")
         self.point_x_entry = ttk.Entry(control_frame, width=10)
@@ -325,6 +361,7 @@ class HoloLensModelSender:
         control_log_btns.pack(fill="x", padx=10, pady=(0, 5))
         ttk.Button(control_log_btns, text="复制控制日志", command=self.copy_control_log).pack(side="left", padx=5)
         ttk.Button(control_log_btns, text="清空控制日志", command=self.clear_control_log).pack(side="left", padx=5)
+        ttk.Button(control_log_btns, text="导出探针CSV", command=self.export_probe_state_csv).pack(side="left", padx=5)
 
         self.status_label = ttk.Label(
             control_tab,
@@ -817,6 +854,9 @@ class HoloLensModelSender:
 
     def register_points(self):
         self.send_control_command("register")
+        start_ms = int(time.time() * 1000)
+        self.control_log("ℹ️ register 已发送，等待配准质量更新")
+        self.poll_register_quality_until_updated(start_ms=start_ms)
 
     def close_hololens_app(self):
         # 当前 Unity 服务端默认不一定实现 close/quit 指令；仍发送尝试
@@ -826,25 +866,44 @@ class HoloLensModelSender:
         step_mm = self.get_move_step_mm()
         if step_mm is None:
             return
-        self.send_control_command("move_probe_up", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+        self.send_control_command(
+            "move_probe_up",
+            success_callback=self.on_move_probe_success,
+            extra_payload={"step_mm": step_mm, "move_frame": self.get_move_frame()}
+        )
 
     def move_probe_down(self):
         step_mm = self.get_move_step_mm()
         if step_mm is None:
             return
-        self.send_control_command("move_probe_down", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+        self.send_control_command(
+            "move_probe_down",
+            success_callback=self.on_move_probe_success,
+            extra_payload={"step_mm": step_mm, "move_frame": self.get_move_frame()}
+        )
 
     def move_probe_left(self):
         step_mm = self.get_move_step_mm()
         if step_mm is None:
             return
-        self.send_control_command("move_probe_left", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+        self.send_control_command(
+            "move_probe_left",
+            success_callback=self.on_move_probe_success,
+            extra_payload={"step_mm": step_mm, "move_frame": self.get_move_frame()}
+        )
 
     def move_probe_right(self):
         step_mm = self.get_move_step_mm()
         if step_mm is None:
             return
-        self.send_control_command("move_probe_right", success_callback=self.on_move_probe_success, extra_payload={"step_mm": step_mm})
+        self.send_control_command(
+            "move_probe_right",
+            success_callback=self.on_move_probe_success,
+            extra_payload={"step_mm": step_mm, "move_frame": self.get_move_frame()}
+        )
+
+    def reset_probe_offset(self):
+        self.send_control_command("reset_probe_offset", success_callback=self.on_probe_state_success)
 
     def get_move_step_mm(self):
         raw = self.move_step_mm_entry.get().strip()
@@ -861,6 +920,21 @@ class HoloLensModelSender:
             messagebox.showerror("错误", "移动步长不能大于 20mm")
             return None
         return mm
+
+    def set_step_preset(self, mm):
+        self.move_step_mm_entry.delete(0, "end")
+        self.move_step_mm_entry.insert(0, f"{float(mm):.1f}")
+        self.control_log(f"🧭 移动步长预设: {float(mm):.1f}mm")
+
+    def get_move_frame(self):
+        frame = (self.move_frame_var.get() or "world").strip().lower()
+        return "local" if frame == "local" else "world"
+
+    def save_runtime_state(self):
+        self.send_control_command("save_runtime_state", success_callback=self.on_runtime_state_saved)
+
+    def load_runtime_state(self):
+        self.send_control_command("load_runtime_state", success_callback=self.on_runtime_state_loaded)
 
     def request_probe_state(self, retry=0):
         self.send_control_command(
@@ -887,8 +961,9 @@ class HoloLensModelSender:
             self.control_log("⚠️ add_point 服务端返回失败")
             return
         if response.get("queued"):
-            self.control_log("ℹ️ add_point 已入队，200ms 后自动同步控制点")
-            self.root.after(200, self.request_points_snapshot)
+            target = self.marker_count + 1
+            self.control_log(f"ℹ️ add_point 已入队，等待控制点数达到 {target}")
+            self.poll_points_until(target_count=target, mode="at_least")
             return
         self.request_points_snapshot()
 
@@ -901,19 +976,79 @@ class HoloLensModelSender:
             self.control_log("⚠️ remove_point 服务端返回失败")
             return
         if response.get("queued"):
-            self.control_log("ℹ️ remove_point 已入队，200ms 后自动同步控制点")
-            self.root.after(200, self.request_points_snapshot)
+            target = max(0, self.marker_count - 1)
+            self.control_log(f"ℹ️ remove_point 已入队，等待控制点数降至 {target}")
+            self.poll_points_until(target_count=target, mode="at_most")
             return
         self.request_points_snapshot()
 
-    def request_points_snapshot(self):
-        self.send_control_command("get_points", success_callback=self.on_get_points_success)
+    def request_points_snapshot(self, success_callback=None):
+        cb = success_callback or self.on_get_points_success
+        self.send_control_command("get_points", success_callback=cb)
+
+    def poll_points_until(self, target_count, mode="at_least", retries=12, delay_ms=120):
+        def _check(response=None):
+            if not response or not response.get("ok", False):
+                if retries <= 0:
+                    self.control_log("⚠️ 点数轮询失败，回包异常")
+                    self.request_points_snapshot()
+                    return
+                self.root.after(delay_ms, lambda: self.poll_points_until(target_count, mode, retries - 1, delay_ms))
+                return
+
+            self.on_get_points_success(response)
+            current = int(response.get("count", len(response.get("points", []))))
+            if mode == "at_least":
+                reached = current >= target_count
+            else:
+                reached = current <= target_count
+
+            if reached:
+                self.control_log(f"✅ 点数已达目标: current={current}, target={target_count}")
+                return
+
+            if retries <= 0:
+                self.control_log(f"⚠️ 点数轮询超时: current={current}, target={target_count}")
+                return
+
+            self.root.after(delay_ms, lambda: self.poll_points_until(target_count, mode, retries - 1, delay_ms))
+
+        self.request_points_snapshot(success_callback=_check)
 
     def request_required_points(self):
         self.send_control_command("get_required_points", success_callback=self.on_get_required_points_success)
 
     def request_models_snapshot(self):
         self.send_control_command("get_models", success_callback=self.on_get_models_success)
+
+    def request_register_quality(self, success_callback=None):
+        cb = success_callback or self.on_get_register_quality_success
+        self.send_control_command("get_register_quality", success_callback=cb)
+
+    def poll_register_quality_until_updated(self, start_ms, retries=20, delay_ms=150):
+        def _check(response=None):
+            if not response or not response.get("ok", False):
+                if retries <= 0:
+                    self.control_log("⚠️ 配准质量轮询失败，回包异常")
+                    return
+                self.root.after(delay_ms, lambda: self.poll_register_quality_until_updated(start_ms, retries - 1, delay_ms))
+                return
+
+            self.on_get_register_quality_success(response)
+            quality_ms = int(response.get("quality_server_ms", 0))
+            msg = str(response.get("message", "unknown"))
+            updated = quality_ms >= start_ms and msg != "not_ready"
+            if updated:
+                self.control_log(f"✅ 配准质量已更新: message={msg}, quality_ms={quality_ms}")
+                return
+
+            if retries <= 0:
+                self.control_log("⚠️ 配准质量轮询超时")
+                return
+
+            self.root.after(delay_ms, lambda: self.poll_register_quality_until_updated(start_ms, retries - 1, delay_ms))
+
+        self.request_register_quality(success_callback=_check)
 
     def on_get_required_points_success(self, response=None):
         if not response:
@@ -982,6 +1117,33 @@ class HoloLensModelSender:
         self.refresh_models_panel()
         self.control_log(f"📦 已同步模型列表: {len(parsed)} 个")
 
+    def on_get_register_quality_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ get_register_quality 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ get_register_quality 失败: {response.get('error', 'unknown')}")
+            return
+
+        register_ok = bool(response.get("register_ok", False))
+        used_points = int(response.get("used_points", 0))
+        rms_m = float(response.get("rms_error_m", 0.0))
+        max_m = float(response.get("max_error_m", 0.0))
+        residuals = response.get("residuals", [])
+        msg = str(response.get("message", "unknown"))
+        rms_mm = rms_m * 1000.0
+        max_mm = max_m * 1000.0
+
+        if register_ok:
+            text = f"配准质量: OK | 点数={used_points} | RMS={rms_mm:.2f}mm | Max={max_mm:.2f}mm | 残差数={len(residuals)}"
+        else:
+            text = f"配准质量: FAIL | reason={msg}"
+        self.register_quality_var.set(text)
+        self.control_log(f"📏 {text}")
+        if residuals:
+            summary = ", ".join([f"{int(r.get('index', 0))}:{float(r.get('residual_m', 0.0))*1000.0:.2f}mm" for r in residuals[:8]])
+            self.control_log(f"📏 每点残差(前8): {summary}")
+
     def on_get_points_success(self, response=None):
         if not response:
             self.control_log("⚠️ get_points 未收到回包")
@@ -1012,7 +1174,7 @@ class HoloLensModelSender:
             self.control_log("⚠️ 探针移动未收到回包")
             return
         if not response.get("ok", False):
-            self.control_log(f"⚠️ 探针移动失败: {response.get('error', 'unknown')}")
+            self.control_log(f"⚠️ 探针移动失败: {response.get('error', 'unknown')} ({response.get('error_code', 'n/a')})")
             return
         if response.get("queued"):
             self.control_log("ℹ️ 探针移动已入队，稍后读取最新探针状态")
@@ -1038,13 +1200,59 @@ class HoloLensModelSender:
         x = float(response.get("x", 0.0))
         y = float(response.get("y", 0.0))
         z = float(response.get("z", 0.0))
+        dx = float(response.get("display_x", x))
+        dy = float(response.get("display_y", y))
+        dz = float(response.get("display_z", z))
+        rx = float(response.get("raw_x", x))
+        ry = float(response.get("raw_y", y))
+        rz = float(response.get("raw_z", z))
         ox = float(response.get("offset_x", 0.0))
         oy = float(response.get("offset_y", 0.0))
         oz = float(response.get("offset_z", 0.0))
         self.control_log(
-            f"🧭 探针状态 x={x:.4f}, y={y:.4f}, z={z:.4f}, "
-            f"offset=({ox:.4f}, {oy:.4f}, {oz:.4f})"
+            f"🧭 探针状态 display=({dx:.4f},{dy:.4f},{dz:.4f}), "
+            f"raw=({rx:.4f},{ry:.4f},{rz:.4f}), "
+            f"offset=({ox:.4f},{oy:.4f},{oz:.4f})"
         )
+        self.probe_state_history.append(
+            {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                "display_x": dx,
+                "display_y": dy,
+                "display_z": dz,
+                "raw_x": rx,
+                "raw_y": ry,
+                "raw_z": rz,
+                "offset_x": ox,
+                "offset_y": oy,
+                "offset_z": oz,
+            }
+        )
+        if len(self.probe_state_history) > 5000:
+            self.probe_state_history = self.probe_state_history[-5000:]
+
+    def export_probe_state_csv(self):
+        if not self.probe_state_history:
+            messagebox.showinfo("提示", "暂无探针状态记录可导出")
+            return
+        save_path = filedialog.asksaveasfilename(
+            title="导出探针状态CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")]
+        )
+        if not save_path:
+            return
+        try:
+            with open(save_path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=["timestamp", "display_x", "display_y", "display_z", "raw_x", "raw_y", "raw_z", "offset_x", "offset_y", "offset_z"]
+                )
+                writer.writeheader()
+                writer.writerows(self.probe_state_history)
+            self.control_log(f"📤 探针状态CSV导出完成: {save_path}, rows={len(self.probe_state_history)}")
+        except Exception as e:
+            self.control_log(f"❌ 导出CSV失败: {e}")
 
     def refresh_points_tree(self):
         for item in self.points_tree.get_children():
@@ -1180,6 +1388,10 @@ class HoloLensModelSender:
                     self._ensure_control_connection_locked(ip, control_port)
                 self.set_control_status(f"已连接 {ip}:{control_port}")
                 self.control_log(f"✅ 控制端已连接: {ip}:{control_port}")
+                self.send_control_command("get_capabilities", success_callback=self.on_get_capabilities_success)
+                self.send_control_command("get_error_codes", success_callback=self.on_get_error_codes_success)
+                self.send_control_command("set_log_enabled", success_callback=self.on_set_log_enabled_success, extra_payload={"log_enabled": bool(self.client_log_enabled_var.get())})
+                self.start_health_polling()
             except Exception as e:
                 with self.control_lock:
                     self._close_control_connection_locked()
@@ -1190,9 +1402,11 @@ class HoloLensModelSender:
 
     def disconnect_control(self):
         def _work():
+            self.stop_health_polling()
             with self.control_lock:
                 self._close_control_connection_locked()
             self.set_control_status("未连接")
+            self.health_var.set("健康状态: 未连接")
             self.control_log("🔌 控制端已断开")
         threading.Thread(target=_work, daemon=True).start()
 
@@ -1223,6 +1437,7 @@ class HoloLensModelSender:
         payload = {
             "type": command_type,
             "req_id": req_id,
+            "action_id": req_id,
             "client_ms": int(time.time() * 1000),
         }
         if extra_payload:
@@ -1235,12 +1450,19 @@ class HoloLensModelSender:
                 if self.control_sock is None or self.control_target != (ip, control_port):
                     raise RuntimeError("控制端未连接，请先点击“连接控制端”")
                 response = self._send_control_request_locked(ip, control_port, payload)
+                if response and response.get("status") == "queued":
+                    action_id = response.get("action_id", req_id)
+                    self.control_log(f"⏳ action[{action_id}] 已排队，等待执行完成")
+                    response = self._poll_action_status_locked(ip, control_port, action_id)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
             self.control_log(f"✅ 控制命令已发送[{req_id}]: {command_type} -> {ip}:{control_port}, elapsed={elapsed_ms}ms")
             if not response:
                 self.control_log(f"ℹ️ 未收到控制回包[{req_id}]")
-            self.root.after(0, lambda: self._set_status_text(f"控制命令发送成功: {command_type}"))
+            if response and not response.get("ok", False):
+                self.root.after(0, lambda: self._set_status_text(f"控制命令失败: {command_type}"))
+            else:
+                self.root.after(0, lambda: self._set_status_text(f"控制命令发送成功: {command_type}"))
 
             if success_callback:
                 self.root.after(0, lambda r=response: success_callback(r))
@@ -1301,7 +1523,10 @@ class HoloLensModelSender:
                 self.control_log(f"📥 控制回包原文: {raw}")
                 elapsed_ms = int((time.perf_counter() - wait_start) * 1000)
                 data = json.loads(raw) if raw else {}
-                self.control_log(f"✅ 回包解析完成[{req_id}], wait={elapsed_ms}ms, type={data.get('type', 'n/a')}, ok={data.get('ok')}")
+                self.control_log(
+                    f"✅ 回包解析完成[{req_id}], wait={elapsed_ms}ms, type={data.get('type', 'n/a')}, "
+                    f"ok={data.get('ok')}, status={data.get('status', 'n/a')}, error_code={data.get('error_code', 'n/a')}"
+                )
                 return data
             except Exception as e:
                 last_error = e
@@ -1310,15 +1535,137 @@ class HoloLensModelSender:
                 self.set_control_status("连接异常")
         raise last_error
 
+    def _poll_action_status_locked(self, ip, control_port, action_id, timeout_s=12.0, interval_s=0.12):
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            req_id = self.next_control_req_id()
+            payload = {
+                "type": "get_action_status",
+                "req_id": req_id,
+                "action_id": action_id,
+                "client_ms": int(time.time() * 1000),
+            }
+            resp = self._send_control_request_locked(ip, control_port, payload)
+            status = str(resp.get("status", "unknown"))
+            if status in ("done", "failed"):
+                self.control_log(f"✅ action[{action_id}] 状态={status}")
+                return resp
+            time.sleep(interval_s)
+
+        self.control_log(f"⚠️ action[{action_id}] 等待超时")
+        return {"ok": False, "status": "failed", "error": "action_timeout", "error_code": "E_ACTION_TIMEOUT", "action_id": action_id}
+
+    def on_get_capabilities_success(self, response=None):
+        if not response or not response.get("ok", False):
+            self.control_log("⚠️ 能力探测失败")
+            return
+        version = response.get("api_version", "unknown")
+        cmds = response.get("commands", [])
+        action_states = response.get("action_statuses", [])
+        move_frames = response.get("move_frames", ["world", "local"])
+        self.move_frame_combo["values"] = move_frames
+        if self.move_frame_var.get() not in move_frames and move_frames:
+            self.move_frame_var.set(move_frames[0])
+        self.control_log(
+            f"🧩 Capabilities: version={version}, commands={len(cmds)}, "
+            f"action_statuses={action_states}, move_frames={move_frames}"
+        )
+
+    def on_get_error_codes_success(self, response=None):
+        if not response or not response.get("ok", False):
+            self.control_log("⚠️ get_error_codes 失败")
+            return
+        codes = response.get("error_codes", {})
+        self.control_log(f"🧾 错误码字典已加载: {len(codes)} 项")
+
+    def on_toggle_log_switch(self):
+        enabled = bool(self.client_log_enabled_var.get())
+        self._append_control_log(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] 🧾 本地日志开关: {'ON' if enabled else 'OFF'}")
+        # 同步服务端日志开关（控制连接存在时生效）
+        self.send_control_command(
+            "set_log_enabled",
+            success_callback=self.on_set_log_enabled_success,
+            extra_payload={"log_enabled": enabled}
+        )
+
+    def on_set_log_enabled_success(self, response=None):
+        if not response:
+            self._append_control_log(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] ⚠️ set_log_enabled 未收到回包")
+            return
+        ok = bool(response.get("ok", False))
+        server_enabled = response.get("log_enabled", None)
+        self._append_control_log(
+            f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {'✅' if ok else '⚠️'} 服务端日志状态: {server_enabled}"
+        )
+
+    def on_runtime_state_saved(self, response=None):
+        if not response:
+            self.control_log("⚠️ save_runtime_state 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ save_runtime_state 失败: {response.get('error', 'unknown')}")
+            return
+        self.control_log(f"💾 运行状态已保存: file={response.get('file', 'n/a')}, points={response.get('points', 0)}")
+
+    def on_runtime_state_loaded(self, response=None):
+        if not response:
+            self.control_log("⚠️ load_runtime_state 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ load_runtime_state 失败: {response.get('error', 'unknown')}")
+            return
+        self.control_log(f"📂 运行状态已恢复: file={response.get('file', 'n/a')}, points={response.get('points', 0)}")
+        self.request_points_snapshot()
+        self.request_probe_state()
+        self.request_models_snapshot()
+
+    def request_health_snapshot(self):
+        self.send_control_command("get_health", success_callback=self.on_get_health_success)
+
+    def on_get_health_success(self, response=None):
+        if not response or not response.get("ok", False):
+            self.health_var.set("健康状态: 异常")
+            return
+        control_ok = bool(response.get("control_listening", False))
+        file_ok = bool(response.get("file_listening", False))
+        hb_ok = bool(response.get("heartbeat_listening", False))
+        q = int(response.get("main_thread_queue", 0))
+        ac = int(response.get("active_control_clients", 0))
+        af = int(response.get("active_file_clients", 0))
+        self.health_var.set(
+            f"健康状态: 控制={'OK' if control_ok else 'X'} 文件={'OK' if file_ok else 'X'} 心跳={'OK' if hb_ok else 'X'} "
+            f"队列={q} 控制连接={ac} 文件连接={af}"
+        )
+
+    def start_health_polling(self):
+        if self.health_polling:
+            return
+        self.health_polling = True
+        self._schedule_health_poll()
+
+    def stop_health_polling(self):
+        self.health_polling = False
+
+    def _schedule_health_poll(self):
+        if not self.health_polling:
+            return
+        self.request_health_snapshot()
+        self.root.after(1000, self._schedule_health_poll)
+
     def on_close(self):
+        self.stop_health_polling()
         with self.control_lock:
             self._close_control_connection_locked()
         self.root.destroy()
 
     def control_log(self, message):
+        if not self.client_log_enabled_var.get():
+            return
         stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         line = f"[{stamp}] {message}"
+        self._append_control_log(line)
 
+    def _append_control_log(self, line):
         def _log():
             self.control_log_text.config(state="normal")
             self.control_log_text.insert("end", line + "\n")
@@ -1339,6 +1686,8 @@ class HoloLensModelSender:
 
     def log(self, message):
         """添加日志"""
+        if not self.client_log_enabled_var.get():
+            return
         def _log():
             self.log_text.config(state="normal")
             self.log_text.insert("end", message + "\n")

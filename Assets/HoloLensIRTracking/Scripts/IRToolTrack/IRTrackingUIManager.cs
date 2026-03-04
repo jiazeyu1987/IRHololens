@@ -7,6 +7,7 @@ using System.Text;
 using System;
 using System.Linq;
 using IRToolTrack;
+using System.Collections;
 
 public class IRTrackingUIManager : MonoBehaviour
 {
@@ -43,6 +44,7 @@ public class IRTrackingUIManager : MonoBehaviour
         if (modelServer == null)
             modelServer = FindObjectOfType<ModelReceiverServer>();
 
+        CleanupLegacyUiWarnings();
         HideVideoCanvas();
 
         // 设置控制面板背景颜色
@@ -50,6 +52,46 @@ public class IRTrackingUIManager : MonoBehaviour
 
         // 立即更新一次
         UpdateAllInfo();
+    }
+
+    void CleanupLegacyUiWarnings()
+    {
+        StartCoroutine(CleanupLegacyUiWarningsDelayed());
+    }
+
+    IEnumerator CleanupLegacyUiWarningsDelayed()
+    {
+        yield return null;
+        try
+        {
+            GameObject fixedMessage = GameObject.Find("FixedMessage");
+            if (fixedMessage == null)
+            {
+                yield break;
+            }
+
+            var canvasRenderer = fixedMessage.GetComponent<CanvasRenderer>();
+            if (canvasRenderer != null)
+            {
+                Destroy(canvasRenderer);
+                Debug.Log("✅ Removed obsolete CanvasRenderer from FixedMessage");
+            }
+
+            var tmp = fixedMessage.GetComponent<TMP_Text>();
+            if (tmp != null && !string.IsNullOrEmpty(tmp.text))
+            {
+                string cleaned = tmp.text.Replace("<u>", "").Replace("</u>", "");
+                if (cleaned != tmp.text)
+                {
+                    tmp.text = cleaned;
+                    Debug.Log("✅ Removed underline tags from FixedMessage text to avoid missing glyph warning");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("⚠️ CleanupLegacyUiWarnings failed: " + ex.Message);
+        }
     }
 
     void Update()

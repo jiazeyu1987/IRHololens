@@ -13,6 +13,9 @@ public class IRTrackingUIManager : MonoBehaviour
 {
     public IRToolTracking trackingManager;
     public ModelReceiverServer modelServer;
+    public bool showMockTestPanel = true;
+    public float mockPanelWidth = 250f;
+    public float mockPanelHeight = 170f;
 
     private TMP_Text ipText;
     private TMP_Text infoText;
@@ -329,11 +332,45 @@ public class IRTrackingUIManager : MonoBehaviour
                 {
                     info += "Models: None";
                 }
+
+                info += $"\nMock: {(modelServer.IsMockModeEnabled() ? "ON" : "OFF")}";
             }
 
             infoText.text = info;
             infoText.color = new Color(0.8f, 1.0f, 0.8f, 1.0f); // 浅绿色文本
         }
+    }
+
+    void OnGUI()
+    {
+        if (!showMockTestPanel || modelServer == null)
+        {
+            return;
+        }
+
+        float width = Mathf.Clamp(mockPanelWidth, 180f, 420f);
+        float height = Mathf.Clamp(mockPanelHeight, 120f, 260f);
+        Rect panelRect = new Rect(12f, Mathf.Max(12f, Screen.height - height - 12f), width, height);
+
+        GUILayout.BeginArea(panelRect, "Mock Test Panel", GUI.skin.window);
+        bool mockEnabled = modelServer.IsMockModeEnabled();
+        GUILayout.Label($"Mock mode: {(mockEnabled ? "ON" : "OFF")}");
+        GUILayout.Space(4f);
+
+        if (GUILayout.Button(mockEnabled ? "关闭模拟模式" : "开启模拟模式"))
+        {
+            modelServer.ToggleMockModeFromUI();
+        }
+        if (GUILayout.Button("一键模拟并生成点"))
+        {
+            modelServer.RunMockFlowFromUI();
+        }
+        if (GUILayout.Button("仅生成4个Mock点"))
+        {
+            modelServer.SeedMockPointsFromUI();
+        }
+
+        GUILayout.EndArea();
     }
 
     string FormatUptime(float seconds)

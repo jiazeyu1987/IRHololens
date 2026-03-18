@@ -49,6 +49,43 @@ class HoloLensModelSender:
         self.client_log_enabled_var = tk.BooleanVar(value=True)
         self.health_polling = False
         self.health_var = tk.StringVar(value="健康状态: 未连接")
+        self.head_tool_id_var = tk.StringVar(value="")
+        self.head_track_include_mark_var = tk.BooleanVar(value=True)
+        self.head_track_include_skin_var = tk.BooleanVar(value=True)
+        self.head_track_include_brain_var = tk.BooleanVar(value=True)
+        self.head_track_include_mask_var = tk.BooleanVar(value=True)
+        self.head_tracking_state_var = tk.StringVar(value="头动跟踪: 未绑定")
+        self.mock_mode_var = tk.StringVar(value="Mock模式: 未知")
+        self.latest_register_ok = None
+        self.latest_register_message = "not_ready"
+        self.latest_icp_ok = None
+        self.latest_icp_message = "not_ready"
+        self.latest_tms_ready = None
+        self.latest_tms_triggered = None
+        self.latest_tms_message = "not_ready"
+        self.head_reference_bound = False
+        self.head_tracking_enabled = False
+        self.workflow_steps = []
+        self.workflow_step_map = {}
+        self.workflow_status_map = {}
+        self.workflow_message_map = {}
+        self.workflow_current_step_no = 1
+        self.workflow_selected_step_no = 1
+        self.workflow_action_token = 0
+        self.workflow_step_tree = None
+        self.workflow_status_var = tk.StringVar(value="流程状态: 未初始化")
+        self.workflow_runtime_var = tk.StringVar(value="运行态: 未连接")
+        self.workflow_detail_title_var = tk.StringVar(value="")
+        self.workflow_detail_desc_var = tk.StringVar(value="")
+        self.workflow_step_result_var = tk.StringVar(value="")
+        self.workflow_execute_btn = None
+        self.workflow_manual_btn = None
+        self.workflow_prev_btn = None
+        self.workflow_next_btn = None
+        self.workflow_add_point_btn = None
+        self.workflow_remove_point_btn = None
+        self.workflow_sync_point_btn = None
+        self.workflow_sync_required_btn = None
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -104,10 +141,13 @@ class HoloLensModelSender:
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=5)
 
+        workflow_tab = ttk.Frame(self.notebook)
         upload_tab = ttk.Frame(self.notebook)
         control_tab = ttk.Frame(self.notebook)
+        self.notebook.add(workflow_tab, text="流程向导(1-18)")
         self.notebook.add(upload_tab, text="模型上传")
         self.notebook.add(control_tab, text="控制与配准")
+        self.workflow_tab = workflow_tab
 
         folder_frame = ttk.LabelFrame(upload_tab, text="选择模型文件夹", padding=10)
         folder_frame.pack(fill="x", padx=5, pady=5)
@@ -170,10 +210,34 @@ class HoloLensModelSender:
         ttk.Label(register_frame, textvariable=self.register_quality_var).grid(row=0, column=1, padx=8, sticky="w")
         ttk.Button(register_frame, text="读取所需点数", command=self.request_required_points).grid(row=0, column=2, padx=5, pady=2)
         ttk.Button(register_frame, text="配准", command=self.register_points).grid(row=0, column=3, padx=5, pady=2)
-        ttk.Button(register_frame, text="读取配准质量", command=self.request_register_quality).grid(row=0, column=4, padx=5, pady=2)
-        ttk.Button(register_frame, text="保存运行状态", command=self.save_runtime_state).grid(row=0, column=5, padx=5, pady=2)
-        ttk.Button(register_frame, text="恢复运行状态", command=self.load_runtime_state).grid(row=0, column=6, padx=5, pady=2)
-        ttk.Button(register_frame, text="关闭HoloLens", command=self.close_hololens_app).grid(row=0, column=7, padx=5, pady=2)
+        ttk.Button(register_frame, text="ICP精配准", command=self.run_icp_refine).grid(row=0, column=4, padx=5, pady=2)
+        ttk.Button(register_frame, text="读取配准质量", command=self.request_register_quality).grid(row=0, column=5, padx=5, pady=2)
+        ttk.Button(register_frame, text="保存运行状态", command=self.save_runtime_state).grid(row=0, column=6, padx=5, pady=2)
+        ttk.Button(register_frame, text="恢复运行状态", command=self.load_runtime_state).grid(row=0, column=7, padx=5, pady=2)
+        ttk.Button(register_frame, text="关闭HoloLens", command=self.close_hololens_app).grid(row=0, column=8, padx=5, pady=2)
+        ttk.Button(register_frame, text="开启Mock模式", command=self.enable_mock_mode).grid(row=1, column=0, padx=5, pady=2)
+        ttk.Button(register_frame, text="关闭Mock模式", command=self.disable_mock_mode).grid(row=1, column=1, padx=5, pady=2)
+        ttk.Button(register_frame, text="一键Mock流程", command=self.run_mock_flow).grid(row=1, column=2, padx=5, pady=2)
+        ttk.Button(register_frame, text="生成Mock点", command=self.add_test_points).grid(row=1, column=3, padx=5, pady=2)
+        ttk.Label(register_frame, textvariable=self.mock_mode_var).grid(row=1, column=4, columnspan=5, padx=8, sticky="w")
+
+        head_track_frame = ttk.LabelFrame(control_tab, text="头动跟踪(步骤15/16)", padding=10)
+        head_track_frame.pack(fill="x", padx=5, pady=5)
+        ttk.Label(head_track_frame, text="头带工具ID(可选):").grid(row=0, column=0, padx=5, pady=2, sticky="w")
+        ttk.Entry(head_track_frame, textvariable=self.head_tool_id_var, width=24).grid(row=0, column=1, padx=5, pady=2, sticky="w")
+        ttk.Checkbutton(head_track_frame, text="mark", variable=self.head_track_include_mark_var).grid(row=0, column=2, padx=5, pady=2, sticky="w")
+        ttk.Checkbutton(head_track_frame, text="skin", variable=self.head_track_include_skin_var).grid(row=0, column=3, padx=5, pady=2, sticky="w")
+        ttk.Checkbutton(head_track_frame, text="brain", variable=self.head_track_include_brain_var).grid(row=0, column=4, padx=5, pady=2, sticky="w")
+        ttk.Checkbutton(head_track_frame, text="mask", variable=self.head_track_include_mask_var).grid(row=0, column=5, padx=5, pady=2, sticky="w")
+
+        ttk.Button(head_track_frame, text="绑定头带参考", command=self.bind_head_reference).grid(row=1, column=0, padx=5, pady=4, sticky="w")
+        ttk.Button(head_track_frame, text="开启头动跟踪", command=self.start_head_tracking).grid(row=1, column=1, padx=5, pady=4, sticky="w")
+        ttk.Button(head_track_frame, text="停止头动跟踪", command=self.stop_head_tracking).grid(row=1, column=2, padx=5, pady=4, sticky="w")
+        ttk.Button(head_track_frame, text="查询跟踪状态", command=self.request_head_tracking_state).grid(row=1, column=3, padx=5, pady=4, sticky="w")
+
+        ttk.Label(head_track_frame, textvariable=self.head_tracking_state_var).grid(
+            row=2, column=0, columnspan=6, padx=5, pady=(4, 0), sticky="w"
+        )
 
         points_frame = ttk.LabelFrame(control_tab, text="控制点与模型列表", padding=10)
         points_frame.pack(fill="both", expand=False, padx=10, pady=5)
@@ -284,6 +348,686 @@ class HoloLensModelSender:
         )
         self.status_label.pack(fill="x", padx=10, pady=(0, 5))
 
+        self.create_workflow_tab(self.workflow_tab)
+        self.init_workflow_state()
+        self.refresh_workflow_runtime_summary()
+        self.schedule_workflow_runtime_refresh()
+        self.notebook.select(self.workflow_tab)
+
+    def create_workflow_tab(self, parent):
+        root_frame = ttk.Frame(parent, padding=10)
+        root_frame.pack(fill="both", expand=True)
+
+        top_frame = ttk.LabelFrame(root_frame, text="流程总览", padding=8)
+        top_frame.pack(fill="x")
+        ttk.Label(top_frame, textvariable=self.workflow_status_var).pack(anchor="w")
+        ttk.Label(top_frame, textvariable=self.workflow_runtime_var).pack(anchor="w", pady=(4, 0))
+
+        body_frame = ttk.Frame(root_frame)
+        body_frame.pack(fill="both", expand=True, pady=(8, 0))
+        body_frame.columnconfigure(0, weight=3)
+        body_frame.columnconfigure(1, weight=4)
+        body_frame.rowconfigure(0, weight=1)
+
+        list_frame = ttk.LabelFrame(body_frame, text="步骤列表(1-18)", padding=6)
+        list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+
+        columns = ("step_no", "title", "status", "result")
+        self.workflow_step_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=18)
+        self.workflow_step_tree.heading("step_no", text="步骤")
+        self.workflow_step_tree.heading("title", text="内容")
+        self.workflow_step_tree.heading("status", text="状态")
+        self.workflow_step_tree.heading("result", text="结果")
+        self.workflow_step_tree.column("step_no", width=60, anchor="center")
+        self.workflow_step_tree.column("title", width=260, anchor="w")
+        self.workflow_step_tree.column("status", width=90, anchor="center")
+        self.workflow_step_tree.column("result", width=220, anchor="w")
+        self.workflow_step_tree.grid(row=0, column=0, sticky="nsew")
+
+        tree_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.workflow_step_tree.yview)
+        self.workflow_step_tree.configure(yscrollcommand=tree_scroll.set)
+        tree_scroll.grid(row=0, column=1, sticky="ns")
+
+        self.workflow_step_tree.bind("<<TreeviewSelect>>", self.on_workflow_step_selected)
+
+        detail_frame = ttk.LabelFrame(body_frame, text="当前步骤详情", padding=8)
+        detail_frame.grid(row=0, column=1, sticky="nsew")
+        detail_frame.columnconfigure(0, weight=1)
+
+        ttk.Label(detail_frame, textvariable=self.workflow_detail_title_var, font=("Arial", 12, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            detail_frame,
+            textvariable=self.workflow_detail_desc_var,
+            justify="left",
+            wraplength=620
+        ).grid(row=1, column=0, sticky="w", pady=(8, 4))
+        ttk.Label(
+            detail_frame,
+            textvariable=self.workflow_step_result_var,
+            justify="left",
+            wraplength=620
+        ).grid(row=2, column=0, sticky="w", pady=(0, 8))
+
+        action_btn_frame = ttk.Frame(detail_frame)
+        action_btn_frame.grid(row=3, column=0, sticky="w", pady=(0, 8))
+        self.workflow_execute_btn = ttk.Button(action_btn_frame, text="执行本步", command=self.workflow_execute_current_step)
+        self.workflow_execute_btn.pack(side="left", padx=(0, 6))
+        self.workflow_manual_btn = ttk.Button(
+            action_btn_frame,
+            text="标记完成(人工)",
+            command=self.workflow_mark_current_done_manual
+        )
+        self.workflow_manual_btn.pack(side="left", padx=(0, 6))
+        ttk.Button(action_btn_frame, text="重置流程", command=self.workflow_reset_progress).pack(side="left")
+
+        step12_ops = ttk.LabelFrame(detail_frame, text="步骤12快捷操作", padding=6)
+        step12_ops.grid(row=4, column=0, sticky="w", pady=(0, 8))
+        self.workflow_add_point_btn = ttk.Button(step12_ops, text="添加标记点", command=self.add_marker_point)
+        self.workflow_add_point_btn.pack(side="left", padx=(0, 4))
+        self.workflow_remove_point_btn = ttk.Button(step12_ops, text="删除标记点", command=self.remove_marker_point)
+        self.workflow_remove_point_btn.pack(side="left", padx=(0, 4))
+        self.workflow_sync_point_btn = ttk.Button(step12_ops, text="同步控制点", command=self.request_points_snapshot)
+        self.workflow_sync_point_btn.pack(side="left", padx=(0, 4))
+        self.workflow_sync_required_btn = ttk.Button(step12_ops, text="读取所需点数", command=self.request_required_points)
+        self.workflow_sync_required_btn.pack(side="left")
+
+        nav_frame = ttk.Frame(detail_frame)
+        nav_frame.grid(row=5, column=0, sticky="w")
+        self.workflow_prev_btn = ttk.Button(nav_frame, text="上一步", command=self.workflow_prev_step)
+        self.workflow_prev_btn.pack(side="left", padx=(0, 6))
+        self.workflow_next_btn = ttk.Button(nav_frame, text="下一步", command=self.workflow_next_step)
+        self.workflow_next_btn.pack(side="left")
+
+    def build_workflow_steps(self):
+        manual_tip = "该步骤在 Slicer 侧完成，完成后点击“标记完成(人工)”。"
+        return [
+            {"step_no": 1, "title": "导入患者MRI数据", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 2, "title": "使用JF3识别F3点", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 3, "title": "使用BrainS分割皮肤模型", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 4, "title": "使用MRRegister分割脑Mask与脑模型", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 5, "title": "在皮肤上标记左眼/右眼/鼻尖/嘴角", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 6, "title": "在MRRegister中加载MNI模板", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 7, "title": "执行模板与脑Mask配准", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 8, "title": "将F3/皮肤/Mask/脑统一到MNI", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 9, "title": "导出皮肤与脑模型OBJ", "description": manual_tip, "step_type": "manual"},
+            {"step_no": 10, "title": "导出F3与四个Mark点坐标", "description": manual_tip, "step_type": "manual"},
+            {
+                "step_no": 11,
+                "title": "打开HoloLens并加载导出模型/点",
+                "description": "执行本步将连接控制端并上传当前文件列表，然后自动同步模型列表。",
+                "step_type": "action",
+                "action_key": "step11",
+            },
+            {
+                "step_no": 12,
+                "title": "采集左眼/右眼/鼻尖/嘴角真实点",
+                "description": "执行本步会同步“所需点数”和“控制点列表”。当控制点数量达到要求时自动通过。",
+                "step_type": "action",
+                "action_key": "step12",
+            },
+            {
+                "step_no": 13,
+                "title": "执行点对点刚体配准",
+                "description": "执行本步将触发 register 并轮询配准质量，显示 OK 后自动通过。",
+                "step_type": "action",
+                "action_key": "step13",
+            },
+            {
+                "step_no": 14,
+                "title": "执行表面ICP精配准",
+                "description": "执行本步将触发 icp_refine 精配准；无反光球时在Mock模式下使用虚拟表面点集。",
+                "step_type": "action",
+                "action_key": "step14",
+            },
+            {
+                "step_no": 15,
+                "title": "绑定头带参考并记录初始位姿",
+                "description": "执行本步将调用 bind_head_reference，并等待 head_reference_bound = true。",
+                "step_type": "action",
+                "action_key": "step15",
+            },
+            {
+                "step_no": 16,
+                "title": "启动头动跟踪并更新模型位姿",
+                "description": "执行本步将调用 start_head_tracking，并等待 head_tracking_enabled = true。",
+                "step_type": "action",
+                "action_key": "step16",
+            },
+            {
+                "step_no": 17,
+                "title": "将TMS探头对齐到F3目标位姿",
+                "description": "该步骤为现场操作步骤，完成后点击“标记完成(人工)”。",
+                "step_type": "manual",
+            },
+            {
+                "step_no": 18,
+                "title": "达到阈值后执行TMS治疗",
+                "description": "执行本步将调用 tms_treat 阈值判定并触发虚拟治疗（无真实TMS设备时走模拟）。",
+                "step_type": "action",
+                "action_key": "step18",
+            },
+        ]
+
+    def init_workflow_state(self):
+        self.workflow_steps = self.build_workflow_steps()
+        self.workflow_step_map = {step["step_no"]: step for step in self.workflow_steps}
+        self.workflow_status_map = {}
+        self.workflow_message_map = {}
+        self.workflow_action_token += 1
+
+        for step in self.workflow_steps:
+            step_no = int(step["step_no"])
+            self.workflow_status_map[step_no] = "locked"
+            self.workflow_message_map[step_no] = ""
+
+        first_step = self.workflow_get_step(1)
+        if first_step is not None:
+            self.workflow_status_map[1] = self.workflow_initial_status(first_step)
+
+        self.workflow_current_step_no = 1
+        self.workflow_selected_step_no = 1
+        self.latest_register_ok = None
+        self.latest_register_message = "not_ready"
+        self.refresh_workflow_runtime_summary()
+        self.workflow_refresh_step_tree()
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_reset_progress(self):
+        if not messagebox.askyesno("确认", "确定要重置流程进度吗？"):
+            return
+        self.init_workflow_state()
+        self.control_log("🔄 流程进度已重置")
+
+    def workflow_initial_status(self, step):
+        if step.get("step_type") == "pending_impl":
+            return "pending_impl"
+        return "ready"
+
+    def workflow_status_text(self, status):
+        mapping = {
+            "locked": "未解锁",
+            "ready": "待执行",
+            "running": "执行中",
+            "done": "已完成",
+            "blocked": "待处理",
+            "pending_impl": "待实现",
+        }
+        return mapping.get(status, status)
+
+    def workflow_get_step(self, step_no):
+        return self.workflow_step_map.get(int(step_no))
+
+    def workflow_is_unlocked(self, step_no):
+        return self.workflow_status_map.get(int(step_no), "locked") != "locked"
+
+    def workflow_set_current_step(self, step_no):
+        step_no = int(step_no)
+        if not self.workflow_is_unlocked(step_no):
+            messagebox.showwarning("提示", f"步骤{step_no}尚未解锁，请先完成前序步骤。")
+            return
+        self.workflow_selected_step_no = step_no
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+        self.workflow_refresh_step_tree()
+
+    def on_workflow_step_selected(self, _event=None):
+        if self.workflow_step_tree is None:
+            return
+        selected = self.workflow_step_tree.selection()
+        if not selected:
+            return
+        try:
+            step_no = int(selected[0])
+        except Exception:
+            return
+        if not self.workflow_is_unlocked(step_no):
+            self.workflow_refresh_step_tree()
+            return
+        self.workflow_selected_step_no = step_no
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_refresh_step_tree(self):
+        if self.workflow_step_tree is None:
+            return
+        selected_iid = str(self.workflow_selected_step_no)
+        for iid in self.workflow_step_tree.get_children():
+            self.workflow_step_tree.delete(iid)
+
+        for step in self.workflow_steps:
+            step_no = int(step["step_no"])
+            title = step.get("title", "")
+            status = self.workflow_status_text(self.workflow_status_map.get(step_no, "locked"))
+            msg = self.workflow_message_map.get(step_no, "") or ""
+            short_msg = msg if len(msg) <= 42 else (msg[:42] + "...")
+            self.workflow_step_tree.insert(
+                "",
+                "end",
+                iid=str(step_no),
+                values=(step_no, title, status, short_msg)
+            )
+
+        if self.workflow_step_tree.exists(selected_iid):
+            self.workflow_step_tree.selection_set(selected_iid)
+            self.workflow_step_tree.focus(selected_iid)
+
+    def workflow_update_detail_panel(self):
+        selected_step = self.workflow_get_step(self.workflow_selected_step_no)
+        if selected_step is None:
+            return
+
+        step_no = int(selected_step["step_no"])
+        status_code = self.workflow_status_map.get(step_no, "locked")
+        status_text = self.workflow_status_text(status_code)
+        title = selected_step.get("title", "")
+        desc = selected_step.get("description", "")
+        result = self.workflow_message_map.get(step_no, "")
+        if not result:
+            result = "尚无执行结果。"
+
+        self.workflow_detail_title_var.set(f"步骤 {step_no}: {title} [{status_text}]")
+        self.workflow_detail_desc_var.set(desc)
+        self.workflow_step_result_var.set(f"结果: {result}")
+
+        current_step = self.workflow_get_step(self.workflow_current_step_no)
+        current_title = current_step.get("title", "") if current_step else ""
+        if self.workflow_selected_step_no == self.workflow_current_step_no:
+            self.workflow_status_var.set(
+                f"流程状态: 当前执行步骤 {self.workflow_current_step_no}/18 - {current_title}"
+            )
+        else:
+            self.workflow_status_var.set(
+                f"流程状态: 当前执行步骤 {self.workflow_current_step_no}/18 - {current_title} | 当前查看步骤 {self.workflow_selected_step_no}"
+            )
+
+    def workflow_update_buttons(self):
+        selected_step = self.workflow_get_step(self.workflow_selected_step_no)
+        if selected_step is None:
+            return
+
+        step_no = int(selected_step["step_no"])
+        status_code = self.workflow_status_map.get(step_no, "locked")
+        step_type = selected_step.get("step_type", "manual")
+        is_current_selected = (self.workflow_selected_step_no == self.workflow_current_step_no)
+
+        can_execute = (
+            is_current_selected
+            and step_type == "action"
+            and status_code in ("ready", "blocked")
+        )
+        can_manual = (
+            is_current_selected
+            and step_type in ("manual", "pending_impl")
+            and status_code in ("ready", "blocked", "pending_impl")
+        )
+        manual_text = "标记完成(人工)"
+        if step_type == "pending_impl":
+            manual_text = "标记完成(人工/待实现)"
+
+        self.workflow_execute_btn.configure(state=("normal" if can_execute else "disabled"))
+        self.workflow_manual_btn.configure(text=manual_text, state=("normal" if can_manual else "disabled"))
+
+        prev_enabled = self.workflow_selected_step_no > 1
+        self.workflow_prev_btn.configure(state=("normal" if prev_enabled else "disabled"))
+
+        next_step_no = self.workflow_selected_step_no + 1
+        next_enabled = self.workflow_is_unlocked(next_step_no)
+        self.workflow_next_btn.configure(state=("normal" if next_enabled else "disabled"))
+
+        step12_ops_enabled = (
+            self.workflow_selected_step_no == 12
+            and self.workflow_is_unlocked(12)
+            and status_code != "locked"
+        )
+        state = "normal" if step12_ops_enabled else "disabled"
+        self.workflow_add_point_btn.configure(state=state)
+        self.workflow_remove_point_btn.configure(state=state)
+        self.workflow_sync_point_btn.configure(state=state)
+        self.workflow_sync_required_btn.configure(state=state)
+
+    def workflow_set_step_status(self, step_no, status, message=None):
+        step_no = int(step_no)
+        self.workflow_status_map[step_no] = status
+        if message is not None:
+            self.workflow_message_map[step_no] = message
+        self.workflow_refresh_step_tree()
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_unlock_next_step(self, step_no):
+        next_no = int(step_no) + 1
+        next_step = self.workflow_get_step(next_no)
+        if next_step is None:
+            return
+        if self.workflow_status_map.get(next_no) == "locked":
+            self.workflow_status_map[next_no] = self.workflow_initial_status(next_step)
+
+    def workflow_mark_step_done(self, step_no, message):
+        step_no = int(step_no)
+        self.workflow_set_step_status(step_no, "done", message)
+        self.workflow_unlock_next_step(step_no)
+
+        next_no = step_no + 1
+        if self.workflow_is_unlocked(next_no):
+            self.workflow_current_step_no = next_no
+            self.workflow_selected_step_no = next_no
+        else:
+            self.workflow_current_step_no = step_no
+            self.workflow_selected_step_no = step_no
+
+        self.workflow_refresh_step_tree()
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_mark_current_done_manual(self):
+        step = self.workflow_get_step(self.workflow_current_step_no)
+        if step is None:
+            return
+        step_type = step.get("step_type")
+        if step_type not in ("manual", "pending_impl"):
+            messagebox.showwarning("提示", "当前步骤是自动步骤，请点击“执行本步”。")
+            return
+
+        step_no = int(step["step_no"])
+        if step_type == "pending_impl":
+            msg = f"步骤{step_no}待实现，已人工确认通过。"
+        else:
+            msg = f"步骤{step_no}已人工确认完成。"
+        self.workflow_mark_step_done(step_no, msg)
+        self.control_log(f"✅ {msg}")
+
+    def workflow_prev_step(self):
+        prev_no = self.workflow_selected_step_no - 1
+        if prev_no < 1:
+            return
+        self.workflow_selected_step_no = prev_no
+        self.workflow_refresh_step_tree()
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_next_step(self):
+        next_no = self.workflow_selected_step_no + 1
+        if not self.workflow_is_unlocked(next_no):
+            messagebox.showwarning("提示", "下一步尚未解锁。")
+            return
+        self.workflow_selected_step_no = next_no
+        self.workflow_refresh_step_tree()
+        self.workflow_update_detail_panel()
+        self.workflow_update_buttons()
+
+    def workflow_execute_current_step(self):
+        step = self.workflow_get_step(self.workflow_current_step_no)
+        if step is None:
+            return
+
+        if self.workflow_selected_step_no != self.workflow_current_step_no:
+            messagebox.showwarning("提示", "请先回到当前执行步骤再操作。")
+            return
+
+        step_no = int(step["step_no"])
+        status_code = self.workflow_status_map.get(step_no, "locked")
+        step_type = step.get("step_type")
+
+        if status_code == "locked":
+            messagebox.showwarning("提示", f"步骤{step_no}尚未解锁。")
+            return
+        if status_code == "done":
+            messagebox.showinfo("提示", f"步骤{step_no}已完成。")
+            return
+        if step_type == "manual":
+            messagebox.showinfo("提示", "该步骤为人工步骤，请完成现场操作后点击“标记完成(人工)”。")
+            return
+        if step_type == "pending_impl":
+            messagebox.showinfo("提示", "该步骤当前为待实现，请人工确认后点击“标记完成(人工/待实现)”。")
+            return
+
+        self.workflow_start_action(step)
+
+    def workflow_start_action(self, step):
+        step_no = int(step["step_no"])
+        action_key = step.get("action_key", "")
+        self.workflow_action_token += 1
+        token = self.workflow_action_token
+        self.workflow_set_step_status(step_no, "running", f"步骤{step_no}执行中...")
+        self.control_log(f"▶️ 开始执行步骤{step_no}: {step.get('title', '')}")
+
+        if action_key == "step11":
+            self.workflow_run_step11(token)
+        elif action_key == "step12":
+            self.workflow_run_step12(token)
+        elif action_key == "step13":
+            self.workflow_run_step13(token)
+        elif action_key == "step14":
+            self.workflow_run_step14(token)
+        elif action_key == "step15":
+            self.workflow_run_step15(token)
+        elif action_key == "step16":
+            self.workflow_run_step16(token)
+        elif action_key == "step18":
+            self.workflow_run_step18(token)
+        else:
+            self.workflow_fail_action(step_no, f"未定义的动作: {action_key}")
+
+    def workflow_fail_action(self, step_no, message):
+        self.workflow_set_step_status(step_no, "blocked", message)
+        self.control_log(f"⚠️ 步骤{step_no}未通过: {message}")
+
+    def workflow_finish_action(self, step_no, message):
+        self.workflow_mark_step_done(step_no, message)
+        self.control_log(f"✅ {message}")
+
+    def workflow_is_action_active(self, step_no, token):
+        return (
+            token == self.workflow_action_token
+            and self.workflow_current_step_no == step_no
+            and self.workflow_status_map.get(step_no) == "running"
+        )
+
+    def workflow_run_step11(self, token):
+        step_no = 11
+        if not self.files_to_send:
+            self.workflow_fail_action(step_no, "未找到可上传文件，请先在“模型上传”页选择目录并刷新文件列表。")
+            return
+
+        if self.control_sock is None:
+            self.connect_control()
+        self.send_all_files()
+        deadline = time.time() + 120.0
+        self.root.after(1800, lambda: self.workflow_poll_step11(token, deadline))
+
+    def workflow_poll_step11(self, token, deadline):
+        step_no = 11
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.control_sock is not None:
+            self.request_models_snapshot()
+        if self.control_sock is not None and len(self.model_items) > 0:
+            self.workflow_finish_action(step_no, f"步骤11完成：控制端已连接，模型已加载({len(self.model_items)}个)。")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "等待模型加载超时，请检查HoloLens端是否成功接收文件。")
+            return
+        self.root.after(1500, lambda: self.workflow_poll_step11(token, deadline))
+
+    def workflow_run_step12(self, token):
+        step_no = 12
+        self.request_required_points()
+        self.request_points_snapshot()
+        deadline = time.time() + 90.0
+        self.root.after(1200, lambda: self.workflow_poll_step12(token, deadline))
+
+    def workflow_poll_step12(self, token, deadline):
+        step_no = 12
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        required = int(self.required_points or 0)
+        current = int(self.marker_count or 0)
+        if required >= 3 and current >= required:
+            self.workflow_finish_action(step_no, f"步骤12完成：控制点数量满足要求({current}/{required})。")
+            return
+
+        if time.time() >= deadline:
+            if required < 3:
+                self.workflow_fail_action(step_no, "所需控制点数无效，请确认mark模型已加载并已读取所需点数。")
+            else:
+                self.workflow_fail_action(step_no, f"控制点不足，当前{current}/{required}，请继续采点后重试。")
+            return
+
+        self.request_required_points()
+        self.request_points_snapshot()
+        self.root.after(1200, lambda: self.workflow_poll_step12(token, deadline))
+
+    def workflow_run_step13(self, token):
+        step_no = 13
+        self.latest_register_ok = None
+        self.latest_register_message = "not_ready"
+        self.register_points()
+        deadline = time.time() + 90.0
+        self.root.after(1500, lambda: self.workflow_poll_step13(token, deadline))
+
+    def workflow_poll_step13(self, token, deadline):
+        step_no = 13
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.latest_register_ok is True:
+            self.workflow_finish_action(step_no, "步骤13完成：点对点刚体配准成功。")
+            return
+
+        if self.latest_register_ok is False and self.latest_register_message not in ("not_ready", "", "unknown"):
+            self.workflow_fail_action(step_no, f"配准失败: {self.latest_register_message}")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "等待配准结果超时，请检查控制点与模型状态。")
+            return
+
+        self.request_register_quality()
+        self.root.after(1200, lambda: self.workflow_poll_step13(token, deadline))
+
+    def workflow_run_step14(self, token):
+        step_no = 14
+        self.latest_icp_ok = None
+        self.latest_icp_message = "not_ready"
+        self.run_icp_refine()
+        deadline = time.time() + 90.0
+        self.root.after(1500, lambda: self.workflow_poll_step14(token, deadline))
+
+    def workflow_poll_step14(self, token, deadline):
+        step_no = 14
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.latest_icp_ok is True:
+            self.workflow_finish_action(step_no, "步骤14完成：ICP精配准成功。")
+            return
+
+        if self.latest_icp_ok is False and self.latest_icp_message not in ("not_ready", "", "unknown"):
+            self.workflow_fail_action(step_no, f"ICP失败: {self.latest_icp_message}")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "等待ICP结果超时，请检查表面点集或Mock模式。")
+            return
+
+        self.request_icp_quality()
+        self.root.after(1200, lambda: self.workflow_poll_step14(token, deadline))
+
+    def workflow_run_step15(self, token):
+        step_no = 15
+        self.bind_head_reference()
+        deadline = time.time() + 30.0
+        self.root.after(1200, lambda: self.workflow_poll_step15(token, deadline))
+
+    def workflow_poll_step15(self, token, deadline):
+        step_no = 15
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.head_reference_bound:
+            self.workflow_finish_action(step_no, "步骤15完成：头带参考已绑定。")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "绑定头带参考超时，请确认头带工具状态。")
+            return
+
+        self.request_head_tracking_state()
+        self.root.after(1200, lambda: self.workflow_poll_step15(token, deadline))
+
+    def workflow_run_step16(self, token):
+        step_no = 16
+        self.start_head_tracking()
+        deadline = time.time() + 30.0
+        self.root.after(1200, lambda: self.workflow_poll_step16(token, deadline))
+
+    def workflow_poll_step16(self, token, deadline):
+        step_no = 16
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.head_tracking_enabled:
+            self.workflow_finish_action(step_no, "步骤16完成：头动跟踪已启动。")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "启动头动跟踪超时，请确认绑定状态和跟踪状态。")
+            return
+
+        self.request_head_tracking_state()
+        self.root.after(1200, lambda: self.workflow_poll_step16(token, deadline))
+
+    def workflow_run_step18(self, token):
+        step_no = 18
+        self.latest_tms_ready = None
+        self.latest_tms_triggered = None
+        self.latest_tms_message = "not_ready"
+        self.run_tms_treat()
+        deadline = time.time() + 25.0
+        self.root.after(1200, lambda: self.workflow_poll_step18(token, deadline))
+
+    def workflow_poll_step18(self, token, deadline):
+        step_no = 18
+        if not self.workflow_is_action_active(step_no, token):
+            return
+
+        if self.latest_tms_triggered is True:
+            self.workflow_finish_action(step_no, "步骤18完成：已达到阈值并执行虚拟TMS治疗。")
+            return
+
+        if self.latest_tms_ready is False and self.latest_tms_message not in ("not_ready", "", "unknown"):
+            self.workflow_fail_action(step_no, f"TMS未达阈值: {self.latest_tms_message}")
+            return
+
+        if time.time() >= deadline:
+            self.workflow_fail_action(step_no, "等待TMS阈值判定超时，请检查探针位姿或启用Mock。")
+            return
+
+        self.request_tms_state()
+        self.root.after(1000, lambda: self.workflow_poll_step18(token, deadline))
+
+    def refresh_workflow_runtime_summary(self):
+        control_connected = self.control_sock is not None
+        required = self.required_points if self.required_points > 0 else "?"
+        reg_text = self.register_quality_var.get().replace("配准质量: ", "")
+        self.workflow_runtime_var.set(
+            f"运行态: 控制端={'已连接' if control_connected else '未连接'} | "
+            f"{self.mock_mode_var.get()} | 点数={self.marker_count}/{required} | "
+            f"配准={reg_text} | 头动={'ON' if self.head_tracking_enabled else ('BOUND' if self.head_reference_bound else 'OFF')}"
+        )
+
+    def schedule_workflow_runtime_refresh(self):
+        self.refresh_workflow_runtime_summary()
+        self.root.after(1000, self.schedule_workflow_runtime_refresh)
+
     def browse_folder(self):
         """浏览并选择文件夹"""
         folder = filedialog.askdirectory(title="选择包含 OBJ 和 TXT 文件的文件夹")
@@ -305,9 +1049,9 @@ class HoloLensModelSender:
 
         self.files_to_send = []
 
-        # 扫描 .obj 和 .txt 文件
+        # 扫描模型与标记点数据文件
         for file_path in Path(folder).iterdir():
-            if file_path.is_file() and file_path.suffix.lower() in ['.obj', '.txt']:
+            if file_path.is_file() and file_path.suffix.lower() in ['.obj', '.txt', '.csv', '.json']:
                 self.files_to_send.append(file_path)
 
                 # 获取文件大小
@@ -327,7 +1071,7 @@ class HoloLensModelSender:
             self.status_label["text"] = f"找到 {len(self.files_to_send)} 个文件"
         else:
             self.send_btn["state"] = "disabled"
-            self.log("未找到 .obj 或 .txt 文件")
+            self.log("未找到可发送文件(.obj/.txt/.csv/.json)")
             self.status_label["text"] = "未找到文件"
 
     def show_model_debug_info(self):
@@ -455,6 +1199,21 @@ class HoloLensModelSender:
                         self.log(f"      {i}. {content}")
                         print(f"  {i}. {content}")
 
+                    if len(lines) > 10:
+                        self.log(f"      ... (还有 {len(lines) - 10} 行)")
+                        print(f"... (还有 {len(lines) - 10} 行)")
+
+                elif file_path.suffix.lower() in ['.csv', '.json']:
+                    with open(file_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                    lines = content.splitlines()
+                    self.log(f"   行数: {len(lines)}")
+                    self.log("   内容预览:")
+                    print(f"行数: {len(lines)}")
+                    for i, line in enumerate(lines[:10], 1):
+                        preview = line.strip()
+                        self.log(f"      {i}. {preview[:120]}")
+                        print(f"  {i}. {preview[:120]}")
                     if len(lines) > 10:
                         self.log(f"      ... (还有 {len(lines) - 10} 行)")
                         print(f"... (还有 {len(lines) - 10} 行)")
@@ -771,9 +1530,60 @@ class HoloLensModelSender:
         self.control_log("ℹ️ register 已发送，等待配准质量更新")
         self.poll_register_quality_until_updated(start_ms=start_ms)
 
+    def run_icp_refine(self):
+        self.send_control_command(
+            "icp_refine",
+            success_callback=self.on_icp_refine_success,
+            extra_payload={"icp_iterations": 20, "icp_max_corr_mm": 20.0}
+        )
+
+    def request_icp_quality(self):
+        self.send_control_command("get_icp_quality", success_callback=self.on_get_icp_quality_success)
+
+    def run_tms_treat(self):
+        self.send_control_command(
+            "tms_treat",
+            success_callback=self.on_tms_treat_success,
+            extra_payload={
+                "target_name": "F3",
+                "position_threshold_mm": 5.0,
+                "angle_threshold_deg": 10.0,
+            }
+        )
+
+    def request_tms_state(self):
+        self.send_control_command("get_tms_state", success_callback=self.on_get_tms_state_success)
+
     def close_hololens_app(self):
         # 当前 Unity 服务端默认不一定实现 close/quit 指令；仍发送尝试
         self.send_control_command("close")
+
+    def enable_mock_mode(self):
+        self.send_control_command(
+            "set_mock_mode",
+            success_callback=self.on_set_mock_mode_success,
+            extra_payload={"mock_enabled": True}
+        )
+
+    def disable_mock_mode(self):
+        self.send_control_command(
+            "set_mock_mode",
+            success_callback=self.on_set_mock_mode_success,
+            extra_payload={"mock_enabled": False}
+        )
+
+    def run_mock_flow(self):
+        self.send_control_command(
+            "run_mock_flow",
+            success_callback=self.on_run_mock_flow_success,
+            extra_payload={"mock_seed_points": True}
+        )
+
+    def add_test_points(self):
+        self.send_control_command(
+            "add_test_point",
+            success_callback=self.on_add_test_points_success
+        )
 
     def move_probe_up(self):
         step_mm = self.get_move_step_mm()
@@ -938,6 +1748,125 @@ class HoloLensModelSender:
         cb = success_callback or self.on_get_register_quality_success
         self.send_control_command("get_register_quality", success_callback=cb)
 
+    def build_head_tracking_payload(self):
+        payload = {
+            "include_mark": bool(self.head_track_include_mark_var.get()),
+            "include_skin": bool(self.head_track_include_skin_var.get()),
+            "include_brain": bool(self.head_track_include_brain_var.get()),
+            "include_mask": bool(self.head_track_include_mask_var.get()),
+        }
+        head_tool_id = self.head_tool_id_var.get().strip()
+        if head_tool_id:
+            payload["head_tool_id"] = head_tool_id
+        return payload
+
+    def bind_head_reference(self):
+        self.send_control_command(
+            "bind_head_reference",
+            success_callback=self.on_bind_head_reference_success,
+            extra_payload=self.build_head_tracking_payload()
+        )
+
+    def start_head_tracking(self):
+        self.send_control_command(
+            "start_head_tracking",
+            success_callback=self.on_start_head_tracking_success,
+            extra_payload=self.build_head_tracking_payload()
+        )
+
+    def stop_head_tracking(self):
+        self.send_control_command(
+            "stop_head_tracking",
+            success_callback=self.on_stop_head_tracking_success
+        )
+
+    def request_head_tracking_state(self):
+        self.send_control_command(
+            "get_head_tracking_state",
+            success_callback=self.on_get_head_tracking_state_success
+        )
+
+    def _render_head_tracking_state(self, response, source, emit_log=True):
+        if not response:
+            if emit_log:
+                self.control_log(f"⚠️ {source} 未收到回包")
+            return
+        if not response.get("ok", False):
+            if emit_log:
+                self.control_log(f"⚠️ {source} 失败: {response.get('error', 'unknown')}")
+            return
+
+        bound = bool(response.get("head_reference_bound", False))
+        enabled = bool(response.get("head_tracking_enabled", False))
+        self.head_reference_bound = bound
+        self.head_tracking_enabled = enabled
+        tool = str(
+            response.get("head_tool_identifier", "")
+            or response.get("head_tool_object", "")
+        ).strip()
+        tracked_models = response.get("tracked_models", [])
+        if isinstance(tracked_models, list):
+            tracked_models_text = ",".join(str(x) for x in tracked_models) if tracked_models else "-"
+        else:
+            tracked_models_text = str(tracked_models)
+        child_count = int(response.get("tracked_child_alive_count", response.get("tracked_child_count", 0)) or 0)
+        applied_count = int(response.get("applied_update_count", response.get("head_tracking_applied_count", 0)) or 0)
+        mode = "运行中" if enabled else ("已绑定" if bound else "未绑定")
+
+        self.head_tracking_state_var.set(
+            f"头动跟踪: {mode} 工具={tool or '自动'} 模型={tracked_models_text} 子节点={child_count} 更新={applied_count}"
+        )
+        if emit_log:
+            self.control_log(
+                f"🧠 {source}: mode={mode}, tool={tool or 'auto'}, models={tracked_models_text}, "
+                f"children={child_count}, applied={applied_count}"
+            )
+        self.refresh_workflow_runtime_summary()
+
+    def on_bind_head_reference_success(self, response=None):
+        self._render_head_tracking_state(response, "bind_head_reference")
+
+    def on_start_head_tracking_success(self, response=None):
+        self._render_head_tracking_state(response, "start_head_tracking")
+
+    def on_stop_head_tracking_success(self, response=None):
+        self._render_head_tracking_state(response, "stop_head_tracking")
+
+    def on_get_head_tracking_state_success(self, response=None):
+        self._render_head_tracking_state(response, "get_head_tracking_state")
+
+    def _render_mock_mode_state(self, response, source):
+        if not response:
+            self.control_log(f"⚠️ {source} 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ {source} 失败: {response.get('error', 'unknown')}")
+            return
+
+        if "mock_mode_enabled" in response:
+            mock_on = bool(response.get("mock_mode_enabled", False))
+        else:
+            mock_on = "ON" in self.mock_mode_var.get()
+        point_count = int(response.get("point_count", response.get("count", 0)) or 0)
+        self.mock_mode_var.set(f"Mock模式: {'ON' if mock_on else 'OFF'} 点数={point_count}")
+        self.control_log(f"🧪 {source}: mock={'ON' if mock_on else 'OFF'}, points={point_count}")
+
+    def on_set_mock_mode_success(self, response=None):
+        self._render_mock_mode_state(response, "set_mock_mode")
+        self.request_probe_state()
+        self.refresh_workflow_runtime_summary()
+
+    def on_run_mock_flow_success(self, response=None):
+        self._render_mock_mode_state(response, "run_mock_flow")
+        self.request_points_snapshot()
+        self.request_probe_state()
+        self.refresh_workflow_runtime_summary()
+
+    def on_add_test_points_success(self, response=None):
+        self._render_mock_mode_state(response, "add_test_point")
+        self.request_points_snapshot()
+        self.refresh_workflow_runtime_summary()
+
     def poll_register_quality_until_updated(self, start_ms, retries=20, delay_ms=150):
         def _check(response=None):
             if not response or not response.get("ok", False):
@@ -979,6 +1908,7 @@ class HoloLensModelSender:
         self.control_log(
             f"📐 所需控制点={required}, mark_loaded={mark_loaded}, mark_child_count={child_count}"
         )
+        self.refresh_workflow_runtime_summary()
 
     def on_get_models_success(self, response=None):
         if not response:
@@ -1035,13 +1965,18 @@ class HoloLensModelSender:
         self.model_items = parsed
         self.refresh_models_panel()
         self.control_log(f"📦 已同步子模型列表: {len(parsed)} 个")
+        self.refresh_workflow_runtime_summary()
 
     def on_get_register_quality_success(self, response=None):
         if not response:
             self.control_log("⚠️ get_register_quality 未收到回包")
+            self.latest_register_ok = False
+            self.latest_register_message = "no_response"
             return
         if not response.get("ok", False):
             self.control_log(f"⚠️ get_register_quality 失败: {response.get('error', 'unknown')}")
+            self.latest_register_ok = False
+            self.latest_register_message = str(response.get("error", "unknown"))
             return
 
         register_ok = bool(response.get("register_ok", False))
@@ -1050,6 +1985,8 @@ class HoloLensModelSender:
         max_m = float(response.get("max_error_m", 0.0))
         residuals = response.get("residuals", [])
         msg = str(response.get("message", "unknown"))
+        self.latest_register_ok = register_ok
+        self.latest_register_message = msg
         rms_mm = rms_m * 1000.0
         max_mm = max_m * 1000.0
 
@@ -1062,6 +1999,64 @@ class HoloLensModelSender:
         if residuals:
             summary = ", ".join([f"{int(r.get('index', 0))}:{float(r.get('residual_m', 0.0))*1000.0:.2f}mm" for r in residuals[:8]])
             self.control_log(f"📏 每点残差(前8): {summary}")
+        self.refresh_workflow_runtime_summary()
+
+    def on_icp_refine_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ icp_refine 未收到回包")
+            self.latest_icp_ok = False
+            self.latest_icp_message = "no_response"
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ icp_refine 失败: {response.get('error', 'unknown')}")
+            self.latest_icp_ok = False
+            self.latest_icp_message = str(response.get("error", "unknown"))
+            return
+        self.latest_icp_ok = bool(response.get("icp_ok", response.get("ok", False)))
+        self.latest_icp_message = str(response.get("message", "unknown"))
+        rms_mm = float(response.get("rms_error_m", 0.0)) * 1000.0
+        used = int(response.get("used_points", 0))
+        self.control_log(
+            f"🔧 ICP结果: ok={self.latest_icp_ok}, msg={self.latest_icp_message}, "
+            f"used={used}, rms={rms_mm:.2f}mm"
+        )
+
+    def on_get_icp_quality_success(self, response=None):
+        if not response:
+            return
+        if not response.get("ok", False):
+            self.latest_icp_ok = False
+            self.latest_icp_message = str(response.get("error", "unknown"))
+            return
+        self.latest_icp_ok = bool(response.get("icp_ok", False))
+        self.latest_icp_message = str(response.get("message", "unknown"))
+
+    def _render_tms_state(self, response, source):
+        if not response:
+            self.control_log(f"⚠️ {source} 未收到回包")
+            return
+        if not response.get("ok", False):
+            self.control_log(f"⚠️ {source} 失败: {response.get('error', 'unknown')}")
+            self.latest_tms_ready = False
+            self.latest_tms_triggered = False
+            self.latest_tms_message = str(response.get("error", "unknown"))
+            return
+
+        self.latest_tms_ready = bool(response.get("tms_ready", False))
+        self.latest_tms_triggered = bool(response.get("tms_triggered", False))
+        self.latest_tms_message = str(response.get("message", "unknown"))
+        pos_mm = float(response.get("position_error_mm", 0.0))
+        ang_deg = float(response.get("angle_error_deg", 0.0))
+        self.control_log(
+            f"⚡ {source}: ready={self.latest_tms_ready}, triggered={self.latest_tms_triggered}, "
+            f"pos_err={pos_mm:.2f}mm, ang_err={ang_deg:.2f}deg, msg={self.latest_tms_message}"
+        )
+
+    def on_tms_treat_success(self, response=None):
+        self._render_tms_state(response, "tms_treat")
+
+    def on_get_tms_state_success(self, response=None):
+        self._render_tms_state(response, "get_tms_state")
 
     def on_get_points_success(self, response=None):
         if not response:
@@ -1087,6 +2082,7 @@ class HoloLensModelSender:
         self.marker_count_label.config(text=f"当前标记点个数: {self.marker_count}")
         self.refresh_points_tree()
         self.control_log(f"📍 已同步控制点: {len(parsed_points)} 个")
+        self.refresh_workflow_runtime_summary()
 
     def on_move_probe_success(self, response=None):
         if not response:
@@ -1505,6 +2501,24 @@ class HoloLensModelSender:
             f"🧩 Capabilities: version={version}, commands={len(cmds)}, "
             f"action_statuses={action_states}, move_frames={move_frames}"
         )
+        head_cmds = {
+            "bind_head_reference",
+            "bind_headband_reference",
+            "start_head_tracking",
+            "stop_head_tracking",
+            "get_head_tracking_state",
+        }
+        missing = sorted(head_cmds.difference(set(cmds)))
+        if missing:
+            self.control_log(f"⚠️ 当前服务端缺少头动跟踪命令: {missing}")
+        else:
+            self.control_log("✅ 服务端支持头动跟踪命令(步骤15/16)")
+        icp_tms_cmds = {"icp_refine", "get_icp_quality", "tms_treat", "get_tms_state"}
+        missing_icp_tms = sorted(icp_tms_cmds.difference(set(cmds)))
+        if missing_icp_tms:
+            self.control_log(f"⚠️ 当前服务端缺少ICP/TMS命令: {missing_icp_tms}")
+        else:
+            self.control_log("✅ 服务端支持步骤14/18所需ICP/TMS命令")
 
     def on_get_error_codes_success(self, response=None):
         if not response or not response.get("ok", False):
@@ -1566,6 +2580,7 @@ class HoloLensModelSender:
     def on_get_health_success(self, response=None):
         if not response or not response.get("ok", False):
             self.health_var.set("健康状态: 异常")
+            self.refresh_workflow_runtime_summary()
             return
         control_ok = bool(response.get("control_listening", False))
         file_ok = bool(response.get("file_listening", False))
@@ -1577,6 +2592,12 @@ class HoloLensModelSender:
             f"健康状态: 控制={'OK' if control_ok else 'X'} 文件={'OK' if file_ok else 'X'} 心跳={'OK' if hb_ok else 'X'} "
             f"队列={q} 控制连接={ac} 文件连接={af}"
         )
+        if "mock_mode_enabled" in response:
+            mock_on = bool(response.get("mock_mode_enabled", False))
+            self.mock_mode_var.set(f"Mock模式: {'ON' if mock_on else 'OFF'}")
+        if "head_reference_bound" in response or "head_tracking_enabled" in response:
+            self._render_head_tracking_state(response, "get_health", emit_log=False)
+        self.refresh_workflow_runtime_summary()
 
     def start_health_polling(self):
         if self.health_polling:

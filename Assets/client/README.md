@@ -1,15 +1,18 @@
 # HoloLens 2 模型发送器
 
-用于将 OBJ 模型和 TXT 文件发送到 HoloLens 2 IR 追踪系统的 Python GUI 客户端。
+用于将 OBJ 模型和标记点数据文件发送到 HoloLens 2 IR 追踪系统的 Python GUI 客户端。
 
 ## 功能特性
 
-- 📁 批量选择文件夹中的 OBJ 和 TXT 文件
+- 📁 批量选择文件夹中的 OBJ/TXT/CSV/JSON 文件
 - 📤 一键发送所有文件到 HoloLens 设备
 - 📊 实时显示发送进度和日志
 - 🧭 控制端支持世界/局部坐标移动与步长预设（1/5/10mm）
 - 📏 配准质量显示 RMS / Max / 每点残差
+- 🔧 支持步骤14 ICP精配准控制命令（`icp_refine/get_icp_quality`）
+- ⚡ 支持步骤18 TMS阈值触发控制命令（`tms_treat/get_tms_state`）
 - 💾 运行状态保存/恢复（控制点、探针偏移、模型可视参数）
+- 🧠 头带参考绑定与头动跟踪控制（步骤15/16）
 - 📄 探针三套坐标（raw/offset/display）可导出 CSV
 - 🔌 可配置 IP 地址和端口
 - 📈 显示文件列表和大小信息
@@ -54,7 +57,7 @@ python model_sender.py
 
 ### 4. 选择模型文件夹
 
-- 点击"浏览..."按钮选择包含 OBJ 和 TXT 文件的文件夹
+- 点击"浏览..."按钮选择包含 OBJ/TXT/CSV/JSON 文件的文件夹
 - 点击"刷新文件列表"扫描文件夹
 
 ### 5. 检查文件内容（可选）
@@ -81,6 +84,8 @@ python model_sender.py
 |---------|------|
 | `.obj` | 3D 模型文件（如：skin.obj, mark.obj, drill.obj） |
 | `.txt` | 名称列表文件（如：name.txt，用于重命名模型子对象） |
+| `.csv` | Mark 点坐标文件（如：F3/左眼/右眼/鼻尖/嘴角） |
+| `.json` | Mark 点坐标文件（支持数组或对象结构） |
 
 ## 网络协议
 
@@ -126,10 +131,32 @@ python smoke_test_control.py
 ```
 
 默认连 `127.0.0.1:9100`，会依次测试 capabilities/health/points/models/move/probe_state 等控制命令。
+若服务端支持，还会自动测试 `bind_head_reference/start_head_tracking/stop_head_tracking/get_head_tracking_state`。
+
+步骤14/18（ICP/TMS）命令联调（建议配合 Mock）：
+```bash
+python smoke_test_control.py --ip 192.168.1.10 --port 9100 --run-icp-tms --enable-mock
+```
+可选参数：
+- `--icp-iterations 20`
+- `--icp-max-corr-mm 20`
+- `--target-name F3`
+- `--position-threshold-mm 5`
+- `--angle-threshold-deg 10`
+
+指定头带工具 ID 的示例：
+```bash
+python smoke_test_control.py --ip 192.168.1.10 --port 9100 --head-tool-id HeadBand_01
+```
 
 文件上传链路（9000端口）最小测试：
 ```bash
 python smoke_test_upload.py
+```
+该脚本会发送 `name.txt`、最小 `skin.obj`、`mark_points.csv`、`mark_points.json`，用于覆盖步骤11的“模型+点数据”链路。
+指定目标地址示例：
+```bash
+python smoke_test_upload.py --ip 192.168.1.10 --port 9000
 ```
 
 ## 获取 HoloLens IP 地址

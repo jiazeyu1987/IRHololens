@@ -1,4 +1,4 @@
-﻿// Enhanced server with heartbeats and dual control/data sockets
+// Enhanced server with heartbeats and dual control/data sockets
 using System;
 using System.Collections.Generic;
 using UnityEngine;
@@ -64,6 +64,10 @@ public class RegisterQualityState
     public float rms_error_m;
     public float max_error_m;
     public List<float> residuals_m;
+    public List<string> point_labels;
+    public List<float[]> source_points_m;
+    public List<float[]> target_points_m;
+    public List<float[]> transformed_points_m;
     public long server_ms;
 }
 
@@ -167,6 +171,7 @@ public class ModelReceiverServer : MonoBehaviour
     private TcpListener listener;
     private TcpListener controlListener;
     private TcpListener heartbeatListener;
+    private volatile bool legacyServerRunning = false;
 
     private Thread listenerThread;
     private Thread controlThread;
@@ -202,6 +207,7 @@ public class ModelReceiverServer : MonoBehaviour
     private List<Vector3> pointPosCache = new();
     int addedPointCount = 0;
     private Stack<GameObject> pointStack = new(); // 添加栈结构记录小球
+    private readonly List<GameObject> sourcePointObjects = new();
     private GameObject skinModel;
     private Dictionary<string, GameObject> loadedModels = new();
     private Dictionary<string, string> loadedModelPathCache = new();
@@ -217,6 +223,10 @@ public class ModelReceiverServer : MonoBehaviour
         rms_error_m = 0f,
         max_error_m = 0f,
         residuals_m = new List<float>(),
+        point_labels = new List<string>(),
+        source_points_m = new List<float[]>(),
+        target_points_m = new List<float[]>(),
+        transformed_points_m = new List<float[]>(),
         server_ms = 0
     };
     private IcpQualityState icpQualityCache = new IcpQualityState
@@ -263,6 +273,29 @@ public class ModelReceiverServer : MonoBehaviour
     private float mockProbeStateUpdateIntervalSec = 0.2f;
     private float mockProbeStateLastUpdateSec = -999f;
     private float markPointRadiusMm = 3.0f;
+    private readonly object step11MockLock = new();
+    private Coroutine step11MockCoroutine = null;
+    private string step11StatusCache = "idle";
+    private int step11GeneratedCountCache = 0;
+    private int step11ExpectedCountCache = 4;
+    private string step11MessageCache = string.Empty;
+    private string step11CmdIdCache = string.Empty;
+    private List<float[]> step11MockPointsMCache = new();
+    private long step11UpdatedServerMs = 0;
+    private readonly object step12RegisterLock = new();
+    private string step12StatusCache = "idle";
+    private string step12MessageCache = string.Empty;
+    private bool step12RegisterOkCache = false;
+    private int step12UsedPointsCache = 0;
+    private float step12RmsErrorMCache = 0f;
+    private float step12MaxErrorMCache = 0f;
+    private string step12CmdIdCache = string.Empty;
+    private List<float[]> step12TransformMatrix4x4Cache = new();
+    private List<float[]> step12CurrentMarkPointsMCache = new();
+    private long step12UpdatedServerMs = 0;
+    private ControlCommandRouter controlRouter;
+    private ModelStateStore modelStore;
+    private RuntimeStatePersistence runtimeStatePersistence;
 
     void Start()
     {
@@ -280,6 +313,7 @@ public class ModelReceiverServer : MonoBehaviour
         // Unity now acts as MRRegister bridge client and should not listen as the primary server.
         if (enableLegacyTcpServer)
         {
+            legacyServerRunning = true;
             listenerThread = new Thread(ListenForConnection) { IsBackground = true };
             listenerThread.Start();
             Debug.Log($"🔌 File listener thread started on port {port}");
@@ -308,6 +342,9 @@ public class ModelReceiverServer : MonoBehaviour
         }
 
         EnsureBridgeAssetLoadReceiver();
+        controlRouter = BuildControlRouter();
+        modelStore = new ModelStateStore(loadedModels, loadedModelsLock);
+        runtimeStatePersistence = new RuntimeStatePersistence(persistentRootPath, RuntimeStateFileName, RuntimeStateModelsDirName);
 
         Debug.Log("✅ ModelReceiverServer initialized successfully!");
         Announce("启动成功");
@@ -367,14 +404,35 @@ public class ModelReceiverServer : MonoBehaviour
 
     void ListenForConnection() 
     {
-        listener = new TcpListener(IPAddress.Any, port);
-        listener.Start();
-        Debug.Log($"📡 File server listening on port {port}");
-        while (true)
+        try
         {
-            TcpClient client = listener.AcceptTcpClient();
-            Debug.Log($"📨 New file connection from {client.Client.RemoteEndPoint}");
-            ThreadPool.QueueUserWorkItem(HandleFileClient, client);
+            listener = new TcpListener(IPAddress.Any, port);
+            listener.Start();
+            Debug.Log($"📡 File server listening on port {port}");
+            while (legacyServerRunning)
+            {
+                try
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    Debug.Log($"📨 New file connection from {client.Client.RemoteEndPoint}");
+                    ThreadPool.QueueUserWorkItem(HandleFileClient, client);
+                }
+                catch (SocketException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (legacyServerRunning)
+            {
+                Debug.LogError("❌ File listener failed: " + ex.Message);
+            }
         }
     } 
 
@@ -437,10 +495,7 @@ public class ModelReceiverServer : MonoBehaviour
                     UnityMainThreadDispatcher.Instance().Enqueue(() =>
                     {
                         GameObject skinObj = null;
-                        lock (loadedModelsLock)
-                        {
-                            loadedModels.TryGetValue("skin", out skinObj);
-                        }
+                        EnsureModelStore().TryGet("skin", out skinObj);
                         if (skinObj != null)
                         {
                             ApplySkinChildNamesIfAvailable(skinObj);
@@ -463,19 +518,46 @@ public class ModelReceiverServer : MonoBehaviour
 
     void ListenForControl()
     {
-        controlListener = new TcpListener(IPAddress.Any, controlPort);
-        controlListener.Start();
-
-        while (true)
+        try
         {
-            TcpClient client = controlListener.AcceptTcpClient();
-            ThreadPool.QueueUserWorkItem(HandleControlClient, client);
+            controlListener = new TcpListener(IPAddress.Any, controlPort);
+            controlListener.Start();
+
+            while (legacyServerRunning)
+            {
+                try
+                {
+                    TcpClient client = controlListener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(HandleControlClient, client);
+                }
+                catch (SocketException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (legacyServerRunning)
+            {
+                Debug.LogError("❌ Control listener failed: " + ex.Message);
+            }
         }
     }
 
     void HandleControlClient(object obj)
     {
         TcpClient client = obj as TcpClient;
+        if (client == null)
+        {
+            VerboseWarn("⚠️ HandleControlClient received null client.");
+            return;
+        }
+
         Interlocked.Increment(ref activeControlClientCount);
         try
         {
@@ -489,340 +571,22 @@ public class ModelReceiverServer : MonoBehaviour
                 string line = reader.ReadLine();
                 if (string.IsNullOrEmpty(line)) break;
 
-                string reqId = $"svr-{Interlocked.Increment(ref controlReqSeq)}";
+                string reqId = NextControlRequestId();
                 string actionId = reqId;
-                try
-                {
-                    var rawObj = JObject.Parse(line);
-                    var rawReqId = rawObj.Value<string>("req_id");
-                    if (!string.IsNullOrWhiteSpace(rawReqId))
-                    {
-                        reqId = rawReqId;
-                    }
-                    var rawActionId = rawObj.Value<string>("action_id");
-                    if (!string.IsNullOrWhiteSpace(rawActionId))
-                    {
-                        actionId = rawActionId;
-                    }
-                }
-                catch
-                {
-                    // ignore parse here; formal parse below will produce parse_error response
-                }
+                TryExtractControlIds(line, ref reqId, ref actionId);
 
                 VerboseLog($"📝 Control raw line [req_id={reqId}]: {line}");
                 var cmdWatch = System.Diagnostics.Stopwatch.StartNew();
 
-                {
-                    HololensCommand command = null;
-                    Dictionary<string, object> response = null;
-                    try
-                    {
-                        command = JsonConvert.DeserializeObject<HololensCommand>(line);
-                    }
-                    catch (Exception ex)
-                    {
-                        response = new Dictionary<string, object>
-                        {
-                            ["ok"] = false,
-                            ["type"] = "parse_error",
-                            ["req_id"] = reqId,
-                            ["action_id"] = actionId,
-                            ["status"] = "failed",
-                            ["error"] = "parse_error",
-                            ["error_detail"] = ex.Message
-                        };
-                    }
+                Dictionary<string, object> response = ProcessControlLine(line, reqId, actionId, out string commandType);
+                response = FinalizeControlResponse(response, commandType, reqId, actionId);
+                WriteControlResponse(writer, response, reqId);
 
-                    if (response == null && (command == null || string.IsNullOrEmpty(command.type)))
-                    {
-                        response = new Dictionary<string, object>
-                        {
-                            ["ok"] = false,
-                            ["type"] = "invalid_command",
-                            ["req_id"] = reqId,
-                            ["action_id"] = actionId,
-                            ["status"] = "failed",
-                            ["error"] = "command/type is null"
-                        };
-                    }
-
-                    if (response != null)
-                    {
-                        if (!response.ContainsKey("server_ms"))
-                        {
-                            response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                        }
-                        if (!response.ContainsKey("status"))
-                        {
-                            response["status"] = "failed";
-                        }
-                        if (!response.ContainsKey("error_code"))
-                        {
-                            response["error_code"] = ResolveErrorCode(response);
-                        }
-                        string invalidJson = JsonConvert.SerializeObject(response);
-                        VerboseLog($"📤 Control response: {invalidJson}");
-                        writer.WriteLine(invalidJson);
-                        continue;
-                    }
-
-                    VerboseLog($"🎯 Control command parsed: {command.type}, req_id={reqId}");
-                    response = new Dictionary<string, object>()
-                    {
-                        ["ok"] = true,
-                        ["type"] = command.type,
-                        ["req_id"] = reqId,
-                        ["action_id"] = actionId
-                    };
-                    if (command.type == "update_opacity")
-                    {
-                        string modelName = command.model_name.ToLower();
-                        string childName = command.child_name;
-                        float opacity = command.opacity;
-
-                        SetOpacity(modelName, childName, opacity);
-                    }
-                    else if (command.type == "update_color")
-                    {
-                        string modelName = command.model_name.ToLower();
-                        string childName = command.child_name;
-                        float r = command.colorR;
-                        float g = command.colorG;
-                        float b = command.colorB;
-
-                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
-                        {
-                            if (loadedModels.TryGetValue(modelName, out GameObject model))
-                            {
-                                Transform childTransform = model.transform.Find(childName);
-                                if (childTransform != null)
-                                {
-                                    var renderer = childTransform.GetComponent<MeshRenderer>();
-                                    if (renderer != null && renderer.material != null)
-                                    {
-                                        var color = renderer.material.color;
-                                        color.r = r;
-                                        color.g = g;
-                                        color.b = b;
-                                        renderer.material.color = color;
-
-                                        Debug.Log($"🎨 Updated color of {modelName}/{childName} to RGB({r},{g},{b})");
-                                    }
-                                    else
-                                    {
-                                        Debug.LogWarning($"⚠️ Renderer or material missing on {modelName}/{childName}");
-                                    }
-                                }
-                                else
-                                {
-                                    Debug.LogWarning($"⚠️ Child '{childName}' not found in model '{modelName}'");
-                                }
-                            }
-                            else
-                            {
-                                Debug.LogWarning($"⚠️ Model '{modelName}' not found.");
-                            }
-                        });
-                    }
-                    else if (command.type == "add_point")
-                    {
-                        VerboseWarn("add point");
-                        response = QueueAddPoint(actionId);
-                    }
-                    else if (command.type == "add_test_point")
-                    {
-                        VerboseWarn("🧪 add_test_point");
-                        response = RunOnMainThreadSync(AddTestPointResponse);
-                    }
-                    else if (command.type == "remove_point")
-                    {
-                        VerboseWarn("remove point");
-                        response = QueueRemovePoint(actionId);
-                    }
-                    else if (command.type == "get_points")
-                    {
-                        VerboseWarn("get_points");
-                        response = GetPointsResponse();
-                    }
-                    else if (command.type == "get_required_points")
-                    {
-                        response = GetRequiredPointsResponse();
-                    }
-                    else if (command.type == "get_models")
-                    {
-                        response = GetModelsResponse();
-                    }
-                    else if (command.type == "get_model_children")
-                    {
-                        response = RunOnMainThreadSync(GetModelChildrenResponse);
-                    }
-                    else if (command.type == "get_register_quality")
-                    {
-                        response = GetRegisterQualityResponse();
-                    }
-                    else if (command.type == "get_action_status")
-                    {
-                        response = GetActionStatusResponse(command.action_id);
-                    }
-                    else if (command.type == "get_capabilities")
-                    {
-                        response = GetCapabilitiesResponse();
-                    }
-                    else if (command.type == "get_error_codes")
-                    {
-                        response = GetErrorCodesResponse();
-                    }
-                    else if (command.type == "get_health")
-                    {
-                        response = GetHealthResponse();
-                    }
-                    else if (command.type == "set_log_enabled")
-                    {
-                        response = SetLogEnabledResponse(command.log_enabled);
-                    }
-                    else if (command.type == "save_runtime_state")
-                    {
-                        response = RunOnMainThreadSync(SaveRuntimeStateResponse);
-                    }
-                    else if (command.type == "load_runtime_state")
-                    {
-                        response = RunOnMainThreadSync(LoadRuntimeStateResponse);
-                    }
-                    else if (command.type == "set_model_color")
-                    {
-                        response = QueueSetModelColor(command, actionId);
-                    }
-                    else if (command.type == "cycle_model_opacity")
-                    {
-                        response = QueueCycleModelOpacity(command, actionId);
-                    }
-                    else if (command.type == "set_child_color")
-                    {
-                        response = RunOnMainThreadSync(() => SetChildColorResponse(command));
-                    }
-                    else if (command.type == "cycle_child_opacity")
-                    {
-                        response = RunOnMainThreadSync(() => CycleChildOpacityResponse(command));
-                    }
-                    else if (command.type == "register")
-                    {
-                        VerboseWarn("register");
-                        response = QueueRegister(actionId);
-                    }
-                    else if (command.type == "icp_refine")
-                    {
-                        response = QueueIcpRefine(actionId, command);
-                    }
-                    else if (command.type == "get_icp_quality")
-                    {
-                        response = GetIcpQualityResponse();
-                    }
-                    else if (command.type == "bind_head_reference" || command.type == "bind_headband_reference")
-                    {
-                        response = RunOnMainThreadSync(() => BindHeadReferenceResponse(command));
-                    }
-                    else if (command.type == "start_head_tracking")
-                    {
-                        response = RunOnMainThreadSync(() => StartHeadTrackingResponse(command));
-                    }
-                    else if (command.type == "stop_head_tracking")
-                    {
-                        response = RunOnMainThreadSync(StopHeadTrackingResponse);
-                    }
-                    else if (command.type == "get_head_tracking_state")
-                    {
-                        response = RunOnMainThreadSync(GetHeadTrackingStateResponse);
-                    }
-                    else if (command.type == "move_probe_up")
-                    {
-                        float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(0f, stepM, 0f), command.type, actionId, stepM, command.move_frame);
-                    }
-                    else if (command.type == "move_probe_down")
-                    {
-                        float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(0f, -stepM, 0f), command.type, actionId, stepM, command.move_frame);
-                    }
-                    else if (command.type == "move_probe_left")
-                    {
-                        float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(-stepM, 0f, 0f), command.type, actionId, stepM, command.move_frame);
-                    }
-                    else if (command.type == "move_probe_right")
-                    {
-                        float stepM = ResolveStepMeters(command);
-                        response = QueueProbeMove(new Vector3(stepM, 0f, 0f), command.type, actionId, stepM, command.move_frame);
-                    }
-                    else if (command.type == "get_probe_state")
-                    {
-                        response = GetProbeStateResponse();
-                    }
-                    else if (command.type == "reset_probe_offset")
-                    {
-                        response = RunOnMainThreadSync(ResetProbeOffsetResponse);
-                    }
-                    else if (command.type == "tms_treat")
-                    {
-                        response = RunOnMainThreadSync(() => TmsTreatResponse(command));
-                    }
-                    else if (command.type == "get_tms_state")
-                    {
-                        response = GetTmsStateResponse();
-                    }
-                    else if (command.type == "set_mock_mode")
-                    {
-                        response = RunOnMainThreadSync(() => SetMockModeResponse(command));
-                    }
-                    else if (command.type == "run_mock_flow")
-                    {
-                        response = RunOnMainThreadSync(() => RunMockFlowResponse(command));
-                    }
-                    else if (command.type == "close" || command.type == "quit")
-                    {
-                        VerboseWarn("close app");
-                        UnityMainThreadDispatcher.Instance().Enqueue(() =>
-                        {
-                            Debug.Log("🛑 Received remote close command, quitting app.");
-                            Application.Quit();
-                        });
-                    }
-                    else
-                    {
-                        VerboseWarn($"⚠️ Unknown command type: {command.type}");
-                        response["ok"] = false;
-                        response["error"] = "unknown_command";
-                    }
-
-                    response["req_id"] = reqId;
-                    response["action_id"] = actionId;
-                    response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    if (!response.ContainsKey("status"))
-                    {
-                        bool okResp = response.TryGetValue("ok", out var okObj) && Convert.ToBoolean(okObj);
-                        response["status"] = okResp ? "done" : "failed";
-                    }
-                    if (!response.ContainsKey("error_code"))
-                    {
-                        response["error_code"] = ResolveErrorCode(response);
-                    }
-                    string responseJson = JsonConvert.SerializeObject(response);
-                    VerboseLog($"📤 Control response [req_id={reqId}]: {responseJson}");
-                    writer.WriteLine(responseJson);
-                    cmdWatch.Stop();
-                    VerboseLog($"⏱️ Control command done: {command.type}, req_id={reqId}, elapsed={cmdWatch.ElapsedMilliseconds}ms");
-                    continue;
-                }
+                cmdWatch.Stop();
+                VerboseLog($"⏱️ Control command done: {commandType}, req_id={reqId}, elapsed={cmdWatch.ElapsedMilliseconds}ms");
+                continue;
             }
             VerboseLog($"🎮 Control client disconnected: {remote}");
-        }
-        catch (ThreadAbortException)
-        {
-            Debug.LogWarning("ℹ️ Control listener thread aborted");
-        }
-        catch (IOException ioEx) when (ioEx.InnerException is ThreadAbortException)
-        {
-            Debug.LogWarning("ℹ️ Control client IO aborted by thread shutdown");
         }
         catch (IOException ioEx)
         {
@@ -838,101 +602,407 @@ public class ModelReceiverServer : MonoBehaviour
         }
         finally
         {
-            client.Close();
+            try
+            {
+                client.Close();
+            }
+            catch (Exception ex)
+            {
+                VerboseWarn("⚠️ Close control client failed: " + ex.Message);
+            }
             Interlocked.Decrement(ref activeControlClientCount);
         }
+    }
+
+    string NextControlRequestId()
+    {
+        return $"svr-{Interlocked.Increment(ref controlReqSeq)}";
+    }
+
+    void TryExtractControlIds(string line, ref string reqId, ref string actionId)
+    {
+        try
+        {
+            var rawObj = JObject.Parse(line);
+            var rawReqId = rawObj.Value<string>("req_id");
+            if (!string.IsNullOrWhiteSpace(rawReqId))
+            {
+                reqId = rawReqId;
+            }
+            var rawActionId = rawObj.Value<string>("action_id");
+            if (!string.IsNullOrWhiteSpace(rawActionId))
+            {
+                actionId = rawActionId;
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore parse here; formal deserialize below will produce parse_error response.
+        }
+    }
+
+    Dictionary<string, object> ProcessControlLine(string line, string reqId, string actionId, out string commandType)
+    {
+        commandType = "unknown_command";
+        if (!TryDeserializeControlCommand(line, reqId, actionId, out HololensCommand command, out Dictionary<string, object> invalidResponse))
+        {
+            if (invalidResponse != null && invalidResponse.TryGetValue("type", out var invalidTypeObj) && invalidTypeObj != null)
+            {
+                commandType = invalidTypeObj.ToString();
+            }
+            return invalidResponse;
+        }
+
+        commandType = command.type;
+        VerboseLog($"🎯 Control command parsed: {command.type}, req_id={reqId}");
+
+        if (controlRouter == null)
+        {
+            controlRouter = BuildControlRouter();
+        }
+
+        if (!controlRouter.TryDispatch(command, actionId, out var dispatched))
+        {
+            VerboseWarn($"⚠️ Unknown command type: {command.type}");
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = command.type,
+                ["error"] = "unknown_command"
+            };
+        }
+
+        if (dispatched == null)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["type"] = command.type,
+                ["error"] = "null_response"
+            };
+        }
+
+        if (!dispatched.ContainsKey("type"))
+        {
+            dispatched["type"] = command.type;
+        }
+        return dispatched;
+    }
+
+    bool TryDeserializeControlCommand(
+        string line,
+        string reqId,
+        string actionId,
+        out HololensCommand command,
+        out Dictionary<string, object> response)
+    {
+        command = null;
+        response = null;
+        try
+        {
+            command = JsonConvert.DeserializeObject<HololensCommand>(line);
+        }
+        catch (Exception ex)
+        {
+            response = CreateControlFailureResponse("parse_error", reqId, actionId, "parse_error", ex.Message);
+            return false;
+        }
+
+        if (command == null || string.IsNullOrEmpty(command.type))
+        {
+            response = CreateControlFailureResponse("invalid_command", reqId, actionId, "command/type is null");
+            return false;
+        }
+        return true;
+    }
+
+    Dictionary<string, object> CreateControlFailureResponse(
+        string type,
+        string reqId,
+        string actionId,
+        string error,
+        string errorDetail = null)
+    {
+        var response = new Dictionary<string, object>
+        {
+            ["ok"] = false,
+            ["type"] = type,
+            ["req_id"] = reqId,
+            ["action_id"] = actionId,
+            ["status"] = "failed",
+            ["error"] = error
+        };
+        if (!string.IsNullOrWhiteSpace(errorDetail))
+        {
+            response["error_detail"] = errorDetail;
+        }
+        return response;
+    }
+
+    Dictionary<string, object> FinalizeControlResponse(
+        Dictionary<string, object> response,
+        string commandType,
+        string reqId,
+        string actionId)
+    {
+        response ??= new Dictionary<string, object>
+        {
+            ["ok"] = false,
+            ["type"] = commandType ?? "unknown_command",
+            ["error"] = "null_response"
+        };
+
+        if (!response.ContainsKey("type"))
+        {
+            response["type"] = commandType ?? "unknown_command";
+        }
+        response["req_id"] = reqId;
+        response["action_id"] = actionId;
+        response["server_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (!response.ContainsKey("status"))
+        {
+            response["status"] = IsSuccessfulResponse(response) ? "done" : "failed";
+        }
+        if (!response.ContainsKey("error_code"))
+        {
+            response["error_code"] = ResolveErrorCode(response);
+        }
+        return response;
+    }
+
+    bool IsSuccessfulResponse(Dictionary<string, object> response)
+    {
+        if (response == null || !response.TryGetValue("ok", out var okObj) || okObj == null)
+        {
+            return false;
+        }
+        if (okObj is bool b)
+        {
+            return b;
+        }
+        if (okObj is long l)
+        {
+            return l != 0;
+        }
+        if (okObj is int i)
+        {
+            return i != 0;
+        }
+        if (okObj is double d)
+        {
+            return Math.Abs(d) > double.Epsilon;
+        }
+        if (okObj is string s && bool.TryParse(s, out var parsed))
+        {
+            return parsed;
+        }
+        return false;
+    }
+
+    void WriteControlResponse(StreamWriter writer, Dictionary<string, object> response, string reqId)
+    {
+        string responseJson = JsonConvert.SerializeObject(response);
+        VerboseLog($"📤 Control response [req_id={reqId}]: {responseJson}");
+        writer.WriteLine(responseJson);
+    }
+
+    ControlCommandRouter BuildControlRouter()
+    {
+        var router = new ControlCommandRouter();
+        router.Register("update_opacity", (command, actionId) =>
+        {
+            SetOpacity(command.model_name.ToLowerInvariant(), command.child_name, command.opacity);
+            return CreateDefaultOkResponse(command.type);
+        });
+        router.Register("update_color", (command, actionId) =>
+        {
+            QueueUpdateColor(command);
+            return CreateDefaultOkResponse(command.type);
+        });
+        router.Register("add_point", (command, actionId) =>
+        {
+            VerboseWarn("add point");
+            return QueueAddPoint(actionId);
+        });
+        router.Register("add_test_point", (command, actionId) =>
+        {
+            VerboseWarn("🧪 add_test_point");
+            return RunOnMainThreadSync(AddTestPointResponse);
+        });
+        router.Register("remove_point", (command, actionId) =>
+        {
+            VerboseWarn("remove point");
+            return QueueRemovePoint(actionId);
+        });
+        router.Register("get_points", (command, actionId) =>
+        {
+            VerboseWarn("get_points");
+            return GetPointsResponse();
+        });
+        router.Register("get_required_points", (command, actionId) => GetRequiredPointsResponse());
+        router.Register("get_models", (command, actionId) => GetModelsResponse());
+        router.Register("get_model_children", (command, actionId) => RunOnMainThreadSync(GetModelChildrenResponse));
+        router.Register("get_register_quality", (command, actionId) => GetRegisterQualityResponse());
+        router.Register("get_action_status", (command, actionId) => GetActionStatusResponse(command.action_id));
+        router.Register("get_capabilities", (command, actionId) => GetCapabilitiesResponse());
+        router.Register("get_error_codes", (command, actionId) => GetErrorCodesResponse());
+        router.Register("get_health", (command, actionId) => GetHealthResponse());
+        router.Register("set_log_enabled", (command, actionId) => SetLogEnabledResponse(command.log_enabled));
+        router.Register("save_runtime_state", (command, actionId) => RunOnMainThreadSync(SaveRuntimeStateResponse));
+        router.Register("load_runtime_state", (command, actionId) => RunOnMainThreadSync(LoadRuntimeStateResponse));
+        router.Register("set_model_color", (command, actionId) => QueueSetModelColor(command, actionId));
+        router.Register("cycle_model_opacity", (command, actionId) => QueueCycleModelOpacity(command, actionId));
+        router.Register("set_child_color", (command, actionId) => RunOnMainThreadSync(() => SetChildColorResponse(command)));
+        router.Register("cycle_child_opacity", (command, actionId) => RunOnMainThreadSync(() => CycleChildOpacityResponse(command)));
+        router.Register("register", (command, actionId) =>
+        {
+            VerboseWarn("register");
+            return QueueRegister(actionId);
+        });
+        router.Register("icp_refine", (command, actionId) => QueueIcpRefine(actionId, command));
+        router.Register("get_icp_quality", (command, actionId) => GetIcpQualityResponse());
+        router.Register("bind_head_reference", (command, actionId) => RunOnMainThreadSync(() => BindHeadReferenceResponse(command)));
+        router.Register("bind_headband_reference", (command, actionId) => RunOnMainThreadSync(() => BindHeadReferenceResponse(command)));
+        router.Register("start_head_tracking", (command, actionId) => RunOnMainThreadSync(() => StartHeadTrackingResponse(command)));
+        router.Register("stop_head_tracking", (command, actionId) => RunOnMainThreadSync(StopHeadTrackingResponse));
+        router.Register("get_head_tracking_state", (command, actionId) => RunOnMainThreadSync(GetHeadTrackingStateResponse));
+        router.Register("move_probe_up", (command, actionId) => QueueProbeMoveCommand(command, actionId, new Vector3(0f, 1f, 0f)));
+        router.Register("move_probe_down", (command, actionId) => QueueProbeMoveCommand(command, actionId, new Vector3(0f, -1f, 0f)));
+        router.Register("move_probe_left", (command, actionId) => QueueProbeMoveCommand(command, actionId, new Vector3(-1f, 0f, 0f)));
+        router.Register("move_probe_right", (command, actionId) => QueueProbeMoveCommand(command, actionId, new Vector3(1f, 0f, 0f)));
+        router.Register("get_probe_state", (command, actionId) => GetProbeStateResponse());
+        router.Register("reset_probe_offset", (command, actionId) => RunOnMainThreadSync(ResetProbeOffsetResponse));
+        router.Register("tms_treat", (command, actionId) => RunOnMainThreadSync(() => TmsTreatResponse(command)));
+        router.Register("get_tms_state", (command, actionId) => GetTmsStateResponse());
+        router.Register("set_mock_mode", (command, actionId) => RunOnMainThreadSync(() => SetMockModeResponse(command)));
+        router.Register("run_mock_flow", (command, actionId) => RunOnMainThreadSync(() => RunMockFlowResponse(command)));
+        router.Register("close", (command, actionId) => QueueApplicationQuitResponse(command.type));
+        router.Register("quit", (command, actionId) => QueueApplicationQuitResponse(command.type));
+        return router;
+    }
+
+    Dictionary<string, object> QueueApplicationQuitResponse(string commandType)
+    {
+        VerboseWarn("close app");
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            Debug.Log("🛑 Received remote close command, quitting app.");
+            Application.Quit();
+        });
+        return CreateDefaultOkResponse(commandType);
+    }
+
+    Dictionary<string, object> CreateDefaultOkResponse(string type)
+    {
+        return ControlResponseBuilder.DefaultOk(type);
+    }
+
+    ModelStateStore EnsureModelStore()
+    {
+        if (modelStore == null)
+        {
+            modelStore = new ModelStateStore(loadedModels, loadedModelsLock);
+        }
+        return modelStore;
+    }
+
+    RuntimeStatePersistence EnsureRuntimeStatePersistence()
+    {
+        if (runtimeStatePersistence == null)
+        {
+            string root = string.IsNullOrWhiteSpace(persistentRootPath)
+                ? Application.persistentDataPath
+                : persistentRootPath;
+            runtimeStatePersistence = new RuntimeStatePersistence(root, RuntimeStateFileName, RuntimeStateModelsDirName);
+        }
+        return runtimeStatePersistence;
+    }
+
+    Dictionary<string, object> QueueProbeMoveCommand(HololensCommand command, string actionId, Vector3 direction)
+    {
+        float stepM = ResolveStepMeters(command);
+        Vector3 delta = direction * stepM;
+        return QueueProbeMove(delta, command.type, actionId, stepM, command.move_frame);
+    }
+
+    void QueueUpdateColor(HololensCommand command)
+    {
+        string modelName = command.model_name.ToLowerInvariant();
+        string childName = command.child_name;
+        float r = command.colorR;
+        float g = command.colorG;
+        float b = command.colorB;
+
+        UnityMainThreadDispatcher.Instance().Enqueue(() =>
+        {
+            if (EnsureModelStore().TryGet(modelName, out GameObject model))
+            {
+                Transform childTransform = model.transform.Find(childName);
+                if (childTransform != null)
+                {
+                    var renderer = childTransform.GetComponent<MeshRenderer>();
+                    if (renderer != null && renderer.material != null)
+                    {
+                        var color = renderer.material.color;
+                        color.r = r;
+                        color.g = g;
+                        color.b = b;
+                        renderer.material.color = color;
+                        Debug.Log($"🎨 Updated color of {modelName}/{childName} to RGB({r},{g},{b})");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"⚠️ Renderer or material missing on {modelName}/{childName}");
+                    }
+                }
+                else
+                {
+                    Debug.LogWarning($"⚠️ Child '{childName}' not found in model '{modelName}'");
+                }
+            }
+            else
+            {
+                Debug.LogWarning($"⚠️ Model '{modelName}' not found.");
+            }
+        });
     }
 
     void HandleRegister()
     {
         try
         {
-            if (!loadedModels.TryGetValue("skin", out GameObject skinModel))
+            if (!TryValidateRegisterPrerequisites(out int requiredCount))
             {
-                Debug.LogError("❌ register 失败: skin 模型未加载");
-                SetRegisterQualityFailed("skin_not_loaded");
                 return;
             }
 
-            if (skinModel == null)
+            if (!TryCollectRegisterPoints(
+                requiredCount,
+                out Vector3[] sourcePoints,
+                out string sourceModelName,
+                out Vector3[] targetPoints,
+                out GameObject[] targetObjects))
             {
-                Debug.LogError("❌ register 失败: skin GameObject 为 null");
-                SetRegisterQualityFailed("skin_null");
                 return;
             }
 
-            int requiredCount = GetRequiredPointCount();
-            if (requiredCount == 0)
+            if (!TryComputeRegisterTransform(sourcePoints, targetPoints, out Matrix4x4 transformMatrix))
             {
-                Debug.LogError("❌ register 失败: 未找到可用的 mark 控制点（required=0）");
-                SetRegisterQualityFailed("required_points_zero");
                 return;
             }
 
-            if (requiredCount < 3)
-            {
-                Debug.LogError($"❌ register 失败: 所需点数不足 3（required={requiredCount}），无法解刚体变换");
-                SetRegisterQualityFailed("required_points_lt_3");
-                return;
-            }
-
-            if (pointStack.Count < requiredCount)
-            {
-                Debug.LogWarning($"⚠️ register 跳过: 当前添加的小球数量为 {pointStack.Count}，不足所需 {requiredCount} 个");
-                SetRegisterQualityFailed("insufficient_target_points");
-                return;
-            }
-
-            if (!TryCollectSourcePointsForRegister(requiredCount, out Vector3[] sourcePoints, out string sourceModelName, out string sourceErr))
-            {
-                Debug.LogError($"❌ register 失败: source point invalid, err={sourceErr}");
-                SetRegisterQualityFailed(sourceErr ?? "source_points_invalid");
-                return;
-            }
-            for (int i = 0; i < requiredCount; i++)
-            {
-                Debug.Log($"📌 source[{sourceModelName}] 点{i + 1}: {sourcePoints[i]}");
-            }
-
-            var latestN = pointStack.Reverse().Take(requiredCount).Reverse().ToArray();
-            if (latestN.Any(go => go == null))
-            {
-                Debug.LogError("❌ register 失败: 目标点中存在已销毁对象，请先同步/重建点");
-                SetRegisterQualityFailed("target_point_destroyed");
-                return;
-            }
-            Vector3[] targetPoints = latestN.Select(obj => obj.transform.position).ToArray();
-            for (int i = 0; i < requiredCount; i++)
-            {
-                if (!IsFinite(targetPoints[i]))
-                {
-                    Debug.LogError($"❌ register 失败: 目标点坐标非法, index={i}, pos={targetPoints[i]}");
-                    SetRegisterQualityFailed("invalid_target_point");
-                    return;
-                }
-                Debug.Log($"🎯 目标点{i + 1}: {targetPoints[i]}");
-            }
-
-            if (!TryComputeRigidTransformKabsch(sourcePoints, targetPoints, out Matrix4x4 transformMatrix, out string regErr))
-            {
-                Debug.LogError($"❌ register 失败: {regErr}");
-                SetRegisterQualityFailed(regErr);
-                return;
-            }
-
-            float sumSq = 0f;
-            float maxErr = 0f;
-            var residuals = new List<float>(requiredCount);
-            for (int i = 0; i < requiredCount; i++)
-            {
-                Vector3 pred = transformMatrix.MultiplyPoint3x4(sourcePoints[i]);
-                float err = Vector3.Distance(pred, targetPoints[i]);
-                residuals.Add(err);
-                sumSq += err * err;
-                if (err > maxErr) maxErr = err;
-                Debug.Log($"📏 residual[{i + 1}]={err:F6}m, pred={pred}, target={targetPoints[i]}");
-            }
-            float rms = Mathf.Sqrt(sumSq / Mathf.Max(requiredCount, 1));
+            ComputeRegisterResidualMetrics(
+                sourcePoints,
+                targetPoints,
+                targetObjects,
+                transformMatrix,
+                out float rms,
+                out float maxErr,
+                out List<float> residuals,
+                out List<string> pointLabels,
+                out List<float[]> sourcePointRows,
+                out List<float[]> targetPointRows,
+                out List<float[]> transformedPointRows);
 
             int appliedModels = ApplyTransformToRegistrationModels(transformMatrix);
             if (appliedModels <= 0)
@@ -942,7 +1012,7 @@ public class ModelReceiverServer : MonoBehaviour
                 return;
             }
 
-            SetRegisterQualitySuccess(requiredCount, rms, maxErr, residuals);
+            SetRegisterQualitySuccess(sourcePoints.Length, rms, maxErr, residuals, pointLabels, sourcePointRows, targetPointRows, transformedPointRows);
             Debug.Log($"✅ 配准完成：刚体变换已应用到 {appliedModels} 个模型, used_points={requiredCount}");
             Debug.Log($"📏 配准误差: rms={rms:F6}m, max={maxErr:F6}m");
             Announce("配准成功");
@@ -954,12 +1024,183 @@ public class ModelReceiverServer : MonoBehaviour
         }
     }
 
+    bool TryValidateRegisterPrerequisites(out int requiredCount)
+    {
+        requiredCount = 0;
+
+        if (!EnsureModelStore().TryGet("skin", out GameObject registerSkinModel))
+        {
+            Debug.LogError("❌ register 失败: skin 模型未加载");
+            SetRegisterQualityFailed("skin_not_loaded");
+            return false;
+        }
+
+        if (registerSkinModel == null)
+        {
+            Debug.LogError("❌ register 失败: skin GameObject 为 null");
+            SetRegisterQualityFailed("skin_null");
+            return false;
+        }
+
+        requiredCount = GetRequiredPointCount();
+        if (requiredCount == 0)
+        {
+            Debug.LogError("❌ register 失败: 未找到可用的 mark 控制点（required=0）");
+            SetRegisterQualityFailed("required_points_zero");
+            return false;
+        }
+
+        if (requiredCount < 3)
+        {
+            Debug.LogError($"❌ register 失败: 所需点数不足 3（required={requiredCount}），无法解刚体变换");
+            SetRegisterQualityFailed("required_points_lt_3");
+            return false;
+        }
+
+        if (pointStack.Count < requiredCount)
+        {
+            Debug.LogWarning($"⚠️ register 跳过: 当前添加的小球数量为 {pointStack.Count}，不足所需 {requiredCount} 个");
+            SetRegisterQualityFailed("insufficient_target_points");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool TryCollectRegisterPoints(
+        int requiredCount,
+        out Vector3[] sourcePoints,
+        out string sourceModelName,
+        out Vector3[] targetPoints,
+        out GameObject[] targetObjects)
+    {
+        sourcePoints = null;
+        sourceModelName = string.Empty;
+        targetPoints = null;
+        targetObjects = null;
+
+        if (!TryCollectSourcePointsForRegister(requiredCount, out sourcePoints, out sourceModelName, out string sourceErr))
+        {
+            Debug.LogError($"❌ register 失败: source point invalid, err={sourceErr}");
+            SetRegisterQualityFailed(sourceErr ?? "source_points_invalid");
+            return false;
+        }
+
+        for (int i = 0; i < requiredCount; i++)
+        {
+            Debug.Log($"📌 source[{sourceModelName}] 点{i + 1}: {sourcePoints[i]}");
+        }
+
+        targetObjects = pointStack.Reverse().Take(requiredCount).Reverse().ToArray();
+        if (targetObjects.Any(go => go == null))
+        {
+            Debug.LogError("❌ register 失败: 目标点中存在已销毁对象，请先同步/重建点");
+            SetRegisterQualityFailed("target_point_destroyed");
+            return false;
+        }
+
+        targetPoints = targetObjects.Select(obj => obj.transform.position).ToArray();
+        for (int i = 0; i < requiredCount; i++)
+        {
+            if (!IsFinite(targetPoints[i]))
+            {
+                Debug.LogError($"❌ register 失败: 目标点坐标非法, index={i}, pos={targetPoints[i]}");
+                SetRegisterQualityFailed("invalid_target_point");
+                return false;
+            }
+            Debug.Log($"🎯 目标点{i + 1}: {targetPoints[i]}");
+        }
+
+        return true;
+    }
+
+    bool TryComputeRegisterTransform(Vector3[] sourcePoints, Vector3[] targetPoints, out Matrix4x4 transformMatrix)
+    {
+        if (!TryComputeRigidTransformKabsch(sourcePoints, targetPoints, out transformMatrix, out string registerError))
+        {
+            Debug.LogError($"❌ register 失败: {registerError}");
+            SetRegisterQualityFailed(registerError);
+            return false;
+        }
+        return true;
+    }
+
+    void ComputeRegisterResidualMetrics(
+        Vector3[] sourcePoints,
+        Vector3[] targetPoints,
+        IReadOnlyList<GameObject> targetObjects,
+        Matrix4x4 transformMatrix,
+        out float rms,
+        out float maxErr,
+        out List<float> residuals,
+        out List<string> pointLabels,
+        out List<float[]> sourcePointRows,
+        out List<float[]> targetPointRows,
+        out List<float[]> transformedPointRows)
+    {
+        int count = Math.Min(sourcePoints?.Length ?? 0, targetPoints?.Length ?? 0);
+        rms = 0f;
+        maxErr = 0f;
+        residuals = new List<float>(count);
+        pointLabels = new List<string>(count);
+        sourcePointRows = new List<float[]>(count);
+        targetPointRows = new List<float[]>(count);
+        transformedPointRows = new List<float[]>(count);
+        if (count <= 0)
+        {
+            return;
+        }
+
+        float sumSq = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 pred = transformMatrix.MultiplyPoint3x4(sourcePoints[i]);
+            float err = Vector3.Distance(pred, targetPoints[i]);
+            residuals.Add(err);
+            string label = string.Empty;
+            if (targetObjects != null && i < targetObjects.Count && targetObjects[i] != null)
+            {
+                label = targetObjects[i].name ?? string.Empty;
+            }
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                label = $"P{i + 1}";
+            }
+            pointLabels.Add(label);
+            sourcePointRows.Add(new float[] { sourcePoints[i].x, sourcePoints[i].y, sourcePoints[i].z });
+            targetPointRows.Add(new float[] { targetPoints[i].x, targetPoints[i].y, targetPoints[i].z });
+            transformedPointRows.Add(new float[] { pred.x, pred.y, pred.z });
+            sumSq += err * err;
+            if (err > maxErr)
+            {
+                maxErr = err;
+            }
+            Debug.Log($"📏 residual[{i + 1}]={err:F6}m, pred={pred}, target={targetPoints[i]}");
+        }
+
+        rms = Mathf.Sqrt(sumSq / Mathf.Max(count, 1));
+    }
+
     bool TryCollectSourcePointsForRegister(int requiredCount, out Vector3[] sourcePoints, out string sourceModelName, out string error)
     {
         sourcePoints = null;
         sourceModelName = string.Empty;
         error = null;
 
+        string sourceObjErr = null;
+        if (requiredCount == 4 &&
+            TryCollectOrderedFacialPointsFromSourceObjects(Step11DefaultOrderedLabels(), out var sourceFromObjects, out sourceObjErr))
+        {
+            sourcePoints = sourceFromObjects;
+            sourceModelName = "source_points";
+            return true;
+        }
+        if (requiredCount == 4 && !string.IsNullOrWhiteSpace(sourceObjErr))
+        {
+            error = sourceObjErr;
+        }
+
+        // Prefer explicit imported mark points over OBJ mark mesh children.
         string[] sourceCandidates = new[] { "mark_points", "mark", "marker" };
         List<KeyValuePair<string, GameObject>> snapshot;
         lock (loadedModelsLock)
@@ -974,6 +1215,18 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 continue;
             }
+
+            if (requiredCount == 4)
+            {
+                if (TryCollectOrderedFacialPointsFromModel(kv.Value, Step11DefaultOrderedLabels(), out var facialPts, out string facialErr))
+                {
+                    sourcePoints = facialPts;
+                    sourceModelName = candidate;
+                    return true;
+                }
+                error = facialErr;
+            }
+
             var rendererChildren = kv.Value.transform
                 .Cast<Transform>()
                 .Where(t => t != null && t.GetComponent<Renderer>() != null)
@@ -1036,7 +1289,35 @@ public class ModelReceiverServer : MonoBehaviour
                 Debug.Log($"🔁 Applied registration transform to model={kv.Key}, moved_nodes={moved}");
             }
         }
+        int movedSource = ApplyTransformToSourcePointObjects(transformMatrix);
+        if (movedSource > 0)
+        {
+            applied++;
+            Debug.Log($"🔁 Applied registration transform to source_points, moved_nodes={movedSource}");
+        }
         return applied;
+    }
+
+    int ApplyTransformToSourcePointObjects(Matrix4x4 transformMatrix)
+    {
+        int moved = 0;
+        var snapshot = SourcePointObjectsSnapshot();
+        foreach (var go in snapshot)
+        {
+            if (go == null)
+            {
+                continue;
+            }
+            Vector3 oldPos = go.transform.position;
+            Vector3 newPos = transformMatrix.MultiplyPoint3x4(oldPos);
+            if (!IsFinite(newPos))
+            {
+                continue;
+            }
+            go.transform.position = newPos;
+            moved++;
+        }
+        return moved;
     }
 
     int ApplyTransformToModelRenderers(GameObject model, Matrix4x4 transformMatrix)
@@ -1576,6 +1857,32 @@ public class ModelReceiverServer : MonoBehaviour
         };
     }
 
+    void ClearSourcePointObjects(bool destroyObjects = true)
+    {
+        lock (sourcePointObjects)
+        {
+            if (destroyObjects)
+            {
+                foreach (var go in sourcePointObjects)
+                {
+                    if (go != null)
+                    {
+                        Destroy(go);
+                    }
+                }
+            }
+            sourcePointObjects.Clear();
+        }
+    }
+
+    List<GameObject> SourcePointObjectsSnapshot()
+    {
+        lock (sourcePointObjects)
+        {
+            return sourcePointObjects.Where(go => go != null).ToList();
+        }
+    }
+
     public bool IsMockModeEnabled()
     {
         return mockModeEnabled;
@@ -1642,6 +1949,924 @@ public class ModelReceiverServer : MonoBehaviour
         Debug.Log($"🧪 mock mode set: enabled={mockModeEnabled}, seed_points={seedPoints}");
     }
 
+    void SetStep11MockState(string status, int generatedCount, int expectedCount, string message, string cmdId = "")
+    {
+        lock (step11MockLock)
+        {
+            step11StatusCache = string.IsNullOrWhiteSpace(status) ? "idle" : status.Trim().ToLowerInvariant();
+            step11GeneratedCountCache = Mathf.Max(0, generatedCount);
+            step11ExpectedCountCache = Mathf.Max(1, expectedCount);
+            step11MessageCache = message ?? string.Empty;
+            step11CmdIdCache = cmdId ?? string.Empty;
+            step11UpdatedServerMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    public Dictionary<string, object> GetStep11MockStateSnapshot()
+    {
+        lock (step11MockLock)
+        {
+            return new Dictionary<string, object>
+            {
+                ["step11_status"] = step11StatusCache,
+                ["step11_generated_count"] = step11GeneratedCountCache,
+                ["step11_expected_count"] = step11ExpectedCountCache,
+                ["step11_message"] = step11MessageCache,
+                ["step11_cmd_id"] = step11CmdIdCache,
+                ["step11_mock_points_m"] = ClonePointRows(step11MockPointsMCache),
+                ["step11_updated_server_ms"] = step11UpdatedServerMs,
+            };
+        }
+    }
+
+    void SetStep12RegisterState(string status, string message, bool registerOk, int usedPoints, float rmsErrorM, float maxErrorM, string cmdId)
+    {
+        lock (step12RegisterLock)
+        {
+            step12StatusCache = string.IsNullOrWhiteSpace(status) ? "idle" : status.Trim().ToLowerInvariant();
+            step12MessageCache = message ?? string.Empty;
+            step12RegisterOkCache = registerOk;
+            step12UsedPointsCache = Mathf.Max(0, usedPoints);
+            step12RmsErrorMCache = Mathf.Max(0f, rmsErrorM);
+            step12MaxErrorMCache = Mathf.Max(0f, maxErrorM);
+            step12CmdIdCache = cmdId ?? string.Empty;
+            step12UpdatedServerMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    void SetStep12TransformSnapshot(Matrix4x4 transformMatrix, List<float[]> currentMarkPointsM)
+    {
+        lock (step12RegisterLock)
+        {
+            step12TransformMatrix4x4Cache = MatrixRows4x4(transformMatrix);
+            step12CurrentMarkPointsMCache = ClonePointRows(currentMarkPointsM);
+        }
+    }
+
+    void ClearStep12TransformSnapshot()
+    {
+        lock (step12RegisterLock)
+        {
+            step12TransformMatrix4x4Cache = new List<float[]>();
+            step12CurrentMarkPointsMCache = new List<float[]>();
+        }
+    }
+
+    static List<float[]> MatrixRows4x4(Matrix4x4 m)
+    {
+        return new List<float[]>
+        {
+            new float[] { m.m00, m.m01, m.m02, m.m03 },
+            new float[] { m.m10, m.m11, m.m12, m.m13 },
+            new float[] { m.m20, m.m21, m.m22, m.m23 },
+            new float[] { m.m30, m.m31, m.m32, m.m33 },
+        };
+    }
+
+    static List<float[]> VectorRowsFromPoints(IReadOnlyList<Vector3> points)
+    {
+        var rows = new List<float[]>();
+        if (points == null)
+        {
+            return rows;
+        }
+        for (int i = 0; i < points.Count; i++)
+        {
+            Vector3 p = points[i];
+            rows.Add(new float[] { p.x, p.y, p.z });
+        }
+        return rows;
+    }
+
+    void BuildStep12CurrentWorldPointSnapshots(
+        out List<float[]> currentFacialPointsM,
+        out List<float[]> currentMockPointsM)
+    {
+        currentFacialPointsM = new List<float[]>();
+        currentMockPointsM = new List<float[]>();
+        var orderedLabels = Step11DefaultOrderedLabels();
+
+        if (TryCollectStep11SourceFacialPoints(orderedLabels, out var sourceArr, out string _, out string _))
+        {
+            currentFacialPointsM = VectorRowsFromPoints(sourceArr);
+        }
+        if (TryCollectOrderedTargetFacialPointsFromStack(orderedLabels, out var targetArr, out string _))
+        {
+            currentMockPointsM = VectorRowsFromPoints(targetArr);
+        }
+    }
+
+    public Dictionary<string, object> GetStep12RegisterStateSnapshot()
+    {
+        string step12Status;
+        string step12Message;
+        bool step12Ok;
+        int step12UsedPoints;
+        float step12Rms;
+        float step12Max;
+        string step12CmdId;
+        long step12UpdatedMs;
+        List<float[]> step12TransformMatrix;
+        List<float[]> step12CurrentMarkPoints;
+        List<float[]> step12CurrentFacialPoints;
+        List<float[]> step12CurrentMockPoints;
+        lock (step12RegisterLock)
+        {
+            step12Status = step12StatusCache;
+            step12Message = step12MessageCache;
+            step12Ok = step12RegisterOkCache;
+            step12UsedPoints = step12UsedPointsCache;
+            step12Rms = step12RmsErrorMCache;
+            step12Max = step12MaxErrorMCache;
+            step12CmdId = step12CmdIdCache;
+            step12UpdatedMs = step12UpdatedServerMs;
+            step12TransformMatrix = ClonePointRows(step12TransformMatrix4x4Cache);
+            step12CurrentMarkPoints = ClonePointRows(step12CurrentMarkPointsMCache);
+        }
+        BuildStep12CurrentWorldPointSnapshots(out step12CurrentFacialPoints, out step12CurrentMockPoints);
+
+        var snapshot = new Dictionary<string, object>
+        {
+            ["step12_status"] = step12Status,
+            ["step12_message"] = step12Message,
+            ["step12_register_ok"] = step12Ok,
+            ["step12_used_points"] = step12UsedPoints,
+            ["step12_rms_error_m"] = step12Rms,
+            ["step12_max_error_m"] = step12Max,
+            ["step12_cmd_id"] = step12CmdId,
+            ["step12_updated_server_ms"] = step12UpdatedMs,
+            ["step12_transform_matrix4x4"] = step12TransformMatrix,
+            ["step12_current_mark_points_m"] = step12CurrentMarkPoints,
+            ["step12_current_facial_points_m"] = step12CurrentFacialPoints,
+            ["step12_current_mock_points_m"] = step12CurrentMockPoints,
+        };
+
+        var quality = GetRegisterQualityResponse();
+        if (quality != null)
+        {
+            if (quality.TryGetValue("residuals", out var residualsObj))
+            {
+                snapshot["step12_residuals"] = residualsObj;
+            }
+            if (quality.TryGetValue("point_details", out var detailsObj))
+            {
+                snapshot["step12_point_details"] = detailsObj;
+            }
+            if (quality.TryGetValue("source_points_m", out var sourcePointsObj))
+            {
+                snapshot["step12_source_points_m"] = sourcePointsObj;
+            }
+            if (quality.TryGetValue("mock_points_m", out var mockPointsObj))
+            {
+                snapshot["step12_mock_points_m"] = mockPointsObj;
+            }
+            if (quality.TryGetValue("transformed_points_m", out var transformedPointsObj))
+            {
+                snapshot["step12_transformed_points_m"] = transformedPointsObj;
+            }
+        }
+        return snapshot;
+    }
+
+    public void ResetStep12RegisterState(string reason = "")
+    {
+        SetStep12RegisterState("idle", reason ?? string.Empty, false, 0, 0f, 0f, string.Empty);
+        ClearStep12TransformSnapshot();
+    }
+
+    void ClearCollectedTargetPoints()
+    {
+        while (pointStack.Count > 0)
+        {
+            GameObject obj = pointStack.Pop();
+            if (obj != null)
+            {
+                Destroy(obj);
+            }
+        }
+        addedPointCount = 0;
+        RefreshPointCacheFromStack();
+        UpdateInfoMessage();
+    }
+
+    static List<string> Step11DefaultOrderedLabels()
+    {
+        return new List<string> { "左眼", "右眼", "鼻尖", "嘴角" };
+    }
+
+    static List<string> BuildFacialLabelAliases(string label)
+    {
+        var aliases = new List<string>();
+        void AddAlias(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return;
+            }
+            string v = text.Trim();
+            if (!aliases.Any(x => string.Equals(x, v, StringComparison.OrdinalIgnoreCase)))
+            {
+                aliases.Add(v);
+            }
+        }
+
+        string key = (label ?? string.Empty).Trim().ToLowerInvariant();
+        AddAlias(label);
+        switch (key)
+        {
+            case "左眼":
+            case "left_eye":
+            case "left eye":
+            case "lefteye":
+            case "l_eye":
+            case "eye_l":
+                AddAlias("左眼");
+                AddAlias("left_eye");
+                AddAlias("left eye");
+                AddAlias("lefteye");
+                AddAlias("l_eye");
+                AddAlias("eye_l");
+                break;
+            case "右眼":
+            case "right_eye":
+            case "right eye":
+            case "righteye":
+            case "r_eye":
+            case "eye_r":
+                AddAlias("右眼");
+                AddAlias("right_eye");
+                AddAlias("right eye");
+                AddAlias("righteye");
+                AddAlias("r_eye");
+                AddAlias("eye_r");
+                break;
+            case "鼻尖":
+            case "nose_tip":
+            case "nose tip":
+            case "nosetip":
+            case "nose":
+                AddAlias("鼻尖");
+                AddAlias("nose_tip");
+                AddAlias("nose tip");
+                AddAlias("nosetip");
+                AddAlias("nose");
+                break;
+            case "嘴角":
+            case "mouth_corner":
+            case "mouth corner":
+            case "mouthcorner":
+            case "mouth":
+                AddAlias("嘴角");
+                AddAlias("mouth_corner");
+                AddAlias("mouth corner");
+                AddAlias("mouthcorner");
+                AddAlias("mouth");
+                break;
+        }
+        return aliases;
+    }
+
+    bool TryCollectOrderedFacialPointsFromModel(GameObject model, IReadOnlyList<string> orderedLabels, out Vector3[] points, out string error)
+    {
+        points = null;
+        error = null;
+        if (model == null)
+        {
+            error = "source_model_null";
+            return false;
+        }
+        if (orderedLabels == null || orderedLabels.Count < 4)
+        {
+            error = "ordered_labels_invalid";
+            return false;
+        }
+
+        var collected = new Vector3[orderedLabels.Count];
+        for (int i = 0; i < orderedLabels.Count; i++)
+        {
+            string label = orderedLabels[i] ?? string.Empty;
+            bool found = false;
+            foreach (var alias in BuildFacialLabelAliases(label))
+            {
+                if (!TryFindNamedPointInModel(model, alias, out Vector3 pos, out string _))
+                {
+                    continue;
+                }
+                if (!IsFinite(pos))
+                {
+                    continue;
+                }
+                collected[i] = pos;
+                found = true;
+                break;
+            }
+            if (!found)
+            {
+                error = $"facial_source_point_not_found:{label}";
+                return false;
+            }
+        }
+
+        points = collected;
+        return true;
+    }
+
+    bool TryCollectStep11SourceFacialPoints(IReadOnlyList<string> orderedLabels, out Vector3[] sourcePoints, out string sourceModelName, out string error)
+    {
+        sourcePoints = null;
+        sourceModelName = string.Empty;
+        error = null;
+
+        string sourceObjErr = null;
+        if (TryCollectOrderedFacialPointsFromSourceObjects(orderedLabels, out var sourceFromObjects, out sourceObjErr))
+        {
+            sourcePoints = sourceFromObjects;
+            sourceModelName = "source_points";
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(sourceObjErr))
+        {
+            error = sourceObjErr;
+        }
+
+        // Prefer explicit imported mark points over OBJ mark mesh children.
+        // This keeps source points separated from mark_object geometry.
+        string[] sourceCandidates = new[] { "mark_points", "mark", "marker" };
+        List<KeyValuePair<string, GameObject>> snapshot;
+        lock (loadedModelsLock)
+        {
+            snapshot = loadedModels.ToList();
+        }
+
+        foreach (var candidate in sourceCandidates)
+        {
+            var kv = snapshot.FirstOrDefault(x => string.Equals(x.Key, candidate, StringComparison.OrdinalIgnoreCase));
+            if (kv.Value == null)
+            {
+                continue;
+            }
+            if (!TryCollectOrderedFacialPointsFromModel(kv.Value, orderedLabels, out var points, out var err))
+            {
+                // Fallback: if named facial points are unavailable, use the same
+                // renderer-order strategy as step12 register to keep point
+                // correspondences consistent between step11 and step12.
+                var rendererChildren = kv.Value.transform
+                    .Cast<Transform>()
+                    .Where(t => t != null && t.GetComponent<Renderer>() != null)
+                    .ToList();
+                if (rendererChildren.Count < orderedLabels.Count)
+                {
+                    error = err;
+                    continue;
+                }
+
+                var fallbackPts = new Vector3[orderedLabels.Count];
+                bool invalid = false;
+                for (int i = 0; i < orderedLabels.Count; i++)
+                {
+                    var renderer = rendererChildren[i].GetComponent<Renderer>();
+                    Vector3 center = renderer != null ? renderer.bounds.center : rendererChildren[i].position;
+                    if (!IsFinite(center))
+                    {
+                        invalid = true;
+                        error = "invalid_source_point";
+                        break;
+                    }
+                    fallbackPts[i] = center;
+                }
+                if (invalid)
+                {
+                    continue;
+                }
+
+                sourcePoints = fallbackPts;
+                sourceModelName = candidate;
+                return true;
+            }
+            sourcePoints = points;
+            sourceModelName = candidate;
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(error))
+        {
+            error = "step11_source_facial_points_not_found";
+        }
+        return false;
+    }
+
+    static bool NameMatchesAlias(string rawName, string alias)
+    {
+        string name = (rawName ?? string.Empty).Trim().ToLowerInvariant();
+        string key = (alias ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+        return string.Equals(name, key, StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith("_" + key, StringComparison.OrdinalIgnoreCase) ||
+               name.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    bool TryCollectOrderedFacialPointsFromSourceObjects(IReadOnlyList<string> orderedLabels, out Vector3[] points, out string error)
+    {
+        points = null;
+        error = null;
+        var snapshot = SourcePointObjectsSnapshot();
+        if (orderedLabels == null || orderedLabels.Count < 4)
+        {
+            error = "ordered_labels_invalid";
+            return false;
+        }
+        if (snapshot.Count < orderedLabels.Count)
+        {
+            error = "source_points_not_enough";
+            return false;
+        }
+
+        var picked = new Vector3[orderedLabels.Count];
+        var usedIndices = new HashSet<int>();
+        for (int i = 0; i < orderedLabels.Count; i++)
+        {
+            string label = orderedLabels[i] ?? string.Empty;
+            bool found = false;
+            foreach (var alias in BuildFacialLabelAliases(label))
+            {
+                for (int idx = snapshot.Count - 1; idx >= 0; idx--)
+                {
+                    if (usedIndices.Contains(idx))
+                    {
+                        continue;
+                    }
+                    var go = snapshot[idx];
+                    if (go == null)
+                    {
+                        continue;
+                    }
+                    if (!NameMatchesAlias(go.name, alias))
+                    {
+                        continue;
+                    }
+                    Vector3 pos = go.transform.position;
+                    if (!IsFinite(pos))
+                    {
+                        continue;
+                    }
+                    picked[i] = pos;
+                    usedIndices.Add(idx);
+                    found = true;
+                    break;
+                }
+                if (found)
+                {
+                    break;
+                }
+            }
+            if (!found)
+            {
+                error = $"source_point_not_found:{label}";
+                return false;
+            }
+        }
+
+        points = picked;
+        return true;
+    }
+
+    bool TryCollectOrderedTargetFacialPointsFromStack(IReadOnlyList<string> orderedLabels, out Vector3[] targetPoints, out string error)
+    {
+        targetPoints = null;
+        error = null;
+        if (orderedLabels == null || orderedLabels.Count < 4)
+        {
+            error = "ordered_labels_invalid";
+            return false;
+        }
+
+        var snapshot = pointStack
+            .Where(go => go != null)
+            .ToList();
+        if (snapshot.Count < orderedLabels.Count)
+        {
+            error = "insufficient_target_points";
+            return false;
+        }
+
+        var picked = new Vector3[orderedLabels.Count];
+        var usedIndices = new HashSet<int>();
+        for (int i = 0; i < orderedLabels.Count; i++)
+        {
+            string label = orderedLabels[i] ?? string.Empty;
+            bool found = false;
+            foreach (var alias in BuildFacialLabelAliases(label))
+            {
+                for (int idx = snapshot.Count - 1; idx >= 0; idx--)
+                {
+                    if (usedIndices.Contains(idx))
+                    {
+                        continue;
+                    }
+                    var go = snapshot[idx];
+                    if (go == null)
+                    {
+                        continue;
+                    }
+                    if (!NameMatchesAlias(go.name, alias))
+                    {
+                        continue;
+                    }
+                    Vector3 pos = go.transform.position;
+                    if (!IsFinite(pos))
+                    {
+                        continue;
+                    }
+                    picked[i] = pos;
+                    usedIndices.Add(idx);
+                    found = true;
+                    break;
+                }
+                if (found)
+                {
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                // Fallback to insertion order for compatibility with older unlabeled points.
+                var latestN = snapshot.AsEnumerable().Reverse().Take(orderedLabels.Count).Reverse().ToArray();
+                if (latestN.Length < orderedLabels.Count || latestN.Any(x => x == null))
+                {
+                    error = $"target_point_not_found:{label}";
+                    return false;
+                }
+                var fallback = new Vector3[orderedLabels.Count];
+                for (int k = 0; k < orderedLabels.Count; k++)
+                {
+                    Vector3 p = latestN[k].transform.position;
+                    if (!IsFinite(p))
+                    {
+                        error = "invalid_target_point";
+                        return false;
+                    }
+                    fallback[k] = p;
+                }
+                targetPoints = fallback;
+                return true;
+            }
+        }
+
+        targetPoints = picked;
+        return true;
+    }
+
+    Vector3[] BuildStep11MockTargetPoints(Vector3[] sourcePoints, float perPointNoiseScale = 1.0f)
+    {
+        if (sourcePoints == null || sourcePoints.Length <= 0)
+        {
+            return Array.Empty<Vector3>();
+        }
+
+        Vector3 centroid = Vector3.zero;
+        foreach (var p in sourcePoints)
+        {
+            centroid += p;
+        }
+        centroid /= Mathf.Max(1, sourcePoints.Length);
+
+        Quaternion rot = Quaternion.Euler(7.5f, -10.0f, 4.0f);
+        Vector3 translation = new Vector3(0.060f, -0.040f, 0.050f);
+        Vector3[] fixedNoise = new[]
+        {
+            new Vector3( 0.0040f, -0.0022f,  0.0016f),
+            new Vector3(-0.0032f,  0.0025f, -0.0014f),
+            new Vector3( 0.0026f,  0.0031f, -0.0011f),
+            new Vector3(-0.0021f, -0.0028f,  0.0023f),
+        };
+
+        var targets = new Vector3[sourcePoints.Length];
+        float noiseScale = Mathf.Max(0f, perPointNoiseScale);
+        for (int i = 0; i < sourcePoints.Length; i++)
+        {
+            Vector3 local = sourcePoints[i] - centroid;
+            Vector3 transformed = centroid + (rot * local) + translation + (fixedNoise[i % fixedNoise.Length] * noiseScale);
+            targets[i] = transformed;
+        }
+        return targets;
+    }
+
+    public bool StartStep11GenerateMockWorldPoints(IReadOnlyList<string> labels, float startDelaySec, float intervalSec, int requiredPoints, string algorithm, string cmdId, out string message)
+    {
+        message = "ok";
+        if (step11MockCoroutine != null)
+        {
+            message = "step11_mock_generation_running";
+            return false;
+        }
+
+        var orderedLabels = (labels != null && labels.Count >= 4)
+            ? labels.Where(x => !string.IsNullOrWhiteSpace(x)).Take(4).Select(x => x.Trim()).ToList()
+            : Step11DefaultOrderedLabels();
+        if (orderedLabels.Count < 4)
+        {
+            orderedLabels = Step11DefaultOrderedLabels();
+        }
+
+        if (!TryCollectStep11SourceFacialPoints(orderedLabels, out var sourcePoints, out string sourceModelName, out string sourceErr))
+        {
+            lock (step11MockLock)
+            {
+                step11MockPointsMCache = new List<float[]>();
+            }
+            SetStep11MockState("failed", 0, 4, sourceErr ?? "source_points_not_found", cmdId);
+            message = sourceErr ?? "source_points_not_found";
+            return false;
+        }
+        string algoKey = (algorithm ?? string.Empty).Trim().ToLowerInvariant();
+        float noiseScale = 1.0f;
+        if (algoKey.Contains("rigid_exact") || algoKey.Contains("no_noise") || algoKey.Contains("exact"))
+        {
+            noiseScale = 0.0f;
+        }
+        else if (algoKey.Contains("low_noise"))
+        {
+            noiseScale = 0.25f;
+        }
+        Vector3[] targetPoints = BuildStep11MockTargetPoints(sourcePoints, noiseScale);
+        if (targetPoints.Length < 4)
+        {
+            lock (step11MockLock)
+            {
+                step11MockPointsMCache = new List<float[]>();
+            }
+            SetStep11MockState("failed", 0, 4, "target_points_invalid", cmdId);
+            message = "target_points_invalid";
+            return false;
+        }
+        lock (step11MockLock)
+        {
+            step11MockPointsMCache = targetPoints.Select(p => new float[] { p.x, p.y, p.z }).ToList();
+        }
+
+        int effectiveRequired = Mathf.Clamp(requiredPoints > 0 ? requiredPoints : 4, 3, 4);
+        lock (requiredPointsLock)
+        {
+            requiredPointsCache = effectiveRequired;
+        }
+        SetStep11MockState("started", 0, 4, $"source={sourceModelName}, algo={algorithm}, noise_scale={noiseScale:F2}", cmdId);
+        ResetStep12RegisterState("step11_started_reset");
+
+        float safeStartDelay = Mathf.Max(0f, startDelaySec);
+        float safeInterval = Mathf.Max(0.05f, intervalSec);
+        step11MockCoroutine = StartCoroutine(
+            Step11GenerateMockWorldPointsRoutine(orderedLabels, targetPoints, safeStartDelay, safeInterval, effectiveRequired, cmdId)
+        );
+        message = $"started: source={sourceModelName}, required={effectiveRequired}, noise_scale={noiseScale:F2}";
+        return true;
+    }
+
+    IEnumerator Step11GenerateMockWorldPointsRoutine(IReadOnlyList<string> orderedLabels, IReadOnlyList<Vector3> targetPoints, float startDelaySec, float intervalSec, int requiredPoints, string cmdId)
+    {
+        int expected = Mathf.Min(orderedLabels != null ? orderedLabels.Count : 0, targetPoints != null ? targetPoints.Count : 0);
+        expected = Mathf.Max(0, expected);
+        try
+        {
+            ClearCollectedTargetPoints();
+            lock (requiredPointsLock)
+            {
+                requiredPointsCache = requiredPoints;
+            }
+            SetStep11MockState("running", 0, Mathf.Max(1, expected), "step11_mock_world_points_started", cmdId);
+
+            if (startDelaySec > 0f)
+            {
+                yield return new WaitForSeconds(startDelaySec);
+            }
+
+            for (int i = 0; i < expected; i++)
+            {
+                bool spawned = TrySpawnGreenSphereAtPosition(targetPoints[i], out _);
+                if (!spawned)
+                {
+                    string label = orderedLabels != null && i < orderedLabels.Count ? orderedLabels[i] : $"P{i + 1}";
+                    SetStep11MockState("failed", i, Mathf.Max(1, expected), $"spawn_failed:{label}", cmdId);
+                    yield break;
+                }
+
+                if (pointStack.Count > 0)
+                {
+                    var latest = pointStack.Peek();
+                    if (latest != null)
+                    {
+                        string label = orderedLabels != null && i < orderedLabels.Count ? orderedLabels[i] : $"P{i + 1}";
+                        latest.name = $"MockWorld_{label}";
+                    }
+                }
+
+                string progressLabel = orderedLabels != null && i < orderedLabels.Count ? orderedLabels[i] : $"P{i + 1}";
+                SetStep11MockState("running", i + 1, Mathf.Max(1, expected), $"generated:{progressLabel}", cmdId);
+                if (i < expected - 1)
+                {
+                    yield return new WaitForSeconds(intervalSec);
+                }
+            }
+
+            if (expected <= 0)
+            {
+                SetStep11MockState("failed", 0, 4, "step11_no_points_generated", cmdId);
+            }
+            else
+            {
+                SetStep11MockState("done", expected, expected, "step11_done", cmdId);
+            }
+        }
+        finally
+        {
+            step11MockCoroutine = null;
+        }
+    }
+
+    public bool ExecuteStep12RegisterForBridge(string cmdId, out string message)
+    {
+        string safeCmdId = cmdId ?? string.Empty;
+        SetStep12RegisterState("running", "step12_register_running", false, 0, 0f, 0f, safeCmdId);
+        try
+        {
+            HandleRegister();
+            var quality = GetRegisterQualityResponse();
+            bool registerOk = quality.TryGetValue("register_ok", out var okObj) && Convert.ToBoolean(okObj);
+            string qualityMessage = quality.TryGetValue("message", out var msgObj) && msgObj != null ? msgObj.ToString() : string.Empty;
+            int usedPoints = quality.TryGetValue("used_points", out var usedObj) ? Convert.ToInt32(usedObj) : 0;
+            float rmsErrorM = quality.TryGetValue("rms_error_m", out var rmsObj) ? Convert.ToSingle(rmsObj) : 0f;
+            float maxErrorM = quality.TryGetValue("max_error_m", out var maxObj) ? Convert.ToSingle(maxObj) : 0f;
+
+            if (registerOk)
+            {
+                string okMessage = string.IsNullOrWhiteSpace(qualityMessage) ? "ok" : qualityMessage;
+                SetStep12RegisterState("done", okMessage, true, usedPoints, rmsErrorM, maxErrorM, safeCmdId);
+                message = okMessage;
+                return true;
+            }
+
+            string failMessage = string.IsNullOrWhiteSpace(qualityMessage) ? "register_failed" : qualityMessage;
+            SetStep12RegisterState("failed", failMessage, false, usedPoints, rmsErrorM, maxErrorM, safeCmdId);
+            message = failMessage;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            string err = string.IsNullOrWhiteSpace(ex.Message) ? "register_exception" : ex.Message;
+            SetStep12RegisterState("failed", err, false, 0, 0f, 0f, safeCmdId);
+            message = err;
+            return false;
+        }
+    }
+
+    public bool ExecuteStep12IcpRefineForBridge(string cmdId, int icpIterations, float icpMaxCorrMm, out string message)
+    {
+        string safeCmdId = cmdId ?? string.Empty;
+        int safeIterations = Mathf.Clamp(icpIterations > 0 ? icpIterations : 20, 1, 80);
+        float safeMaxCorrMm = Mathf.Clamp(icpMaxCorrMm > 0f ? icpMaxCorrMm : 80f, 1f, 200f);
+
+        SetStep12RegisterState("running", "step12_icp_refine_running", false, 0, 0f, 0f, safeCmdId);
+        ClearStep12TransformSnapshot();
+        SetRegisterQualityFailed("step12_icp_refine_running");
+        try
+        {
+            var orderedLabels = Step11DefaultOrderedLabels();
+            if (!TryCollectStep11SourceFacialPoints(orderedLabels, out var sourceArr, out string sourceModelName, out string sourceErr))
+            {
+                string failMessage = sourceErr ?? "source_points_not_found";
+                SetIcpQualityFailed(failMessage);
+                SetRegisterQualityFailed(failMessage);
+                SetStep12RegisterState("failed", failMessage, false, 0, 0f, 0f, safeCmdId);
+                ClearStep12TransformSnapshot();
+                message = failMessage;
+                return false;
+            }
+            if (!TryCollectOrderedTargetFacialPointsFromStack(orderedLabels, out var targetArr, out string targetErr))
+            {
+                string failMessage = targetErr ?? "target_points_not_found";
+                SetIcpQualityFailed(failMessage);
+                SetRegisterQualityFailed(failMessage);
+                SetStep12RegisterState("failed", failMessage, false, 0, 0f, 0f, safeCmdId);
+                ClearStep12TransformSnapshot();
+                message = failMessage;
+                return false;
+            }
+
+            var sourcePoints = sourceArr.ToList();
+            var targetPoints = targetArr.ToList();
+            if (!TryComputeRigidTransformKabsch(sourcePoints, targetPoints, out Matrix4x4 transformMatrix, out string regErr))
+            {
+                string failMessage = regErr ?? "kabsch_failed";
+                SetIcpQualityFailed(failMessage);
+                SetRegisterQualityFailed(failMessage);
+                SetStep12RegisterState("failed", failMessage, false, 0, 0f, 0f, safeCmdId);
+                ClearStep12TransformSnapshot();
+                message = failMessage;
+                return false;
+            }
+
+            // Use 4-point rigid alignment as ICP initial pose, then run optional ICP micro-refine.
+            int executedIterations = 1;
+            bool refined = false;
+            int icpUsedPoints = sourcePoints.Count;
+            float icpRms = 0f;
+            float icpMax = 0f;
+            if (safeIterations > 1)
+            {
+                var seeded = sourcePoints.Select(p => transformMatrix.MultiplyPoint3x4(p)).ToList();
+                if (TryRunIcp(
+                    seeded,
+                    targetPoints,
+                    safeIterations - 1,
+                    safeMaxCorrMm * 0.001f,
+                    out Matrix4x4 delta,
+                    out int usedPoints,
+                    out int icpIterationsDone,
+                    out float rmsErrorM,
+                    out float maxErrorM,
+                    out string _))
+                {
+                    transformMatrix = delta * transformMatrix;
+                    executedIterations += Mathf.Max(0, icpIterationsDone);
+                    refined = true;
+                    icpUsedPoints = Mathf.Max(icpUsedPoints, usedPoints);
+                    icpRms = rmsErrorM;
+                    icpMax = maxErrorM;
+                }
+            }
+
+            float sumSq = 0f;
+            float maxErr = 0f;
+            int pointCount = Mathf.Min(sourcePoints.Count, targetPoints.Count);
+            var residuals = new List<float>(pointCount);
+            var pointLabels = new List<string>(pointCount);
+            var sourceRows = new List<float[]>(pointCount);
+            var targetRows = new List<float[]>(pointCount);
+            var transformedRows = new List<float[]>(pointCount);
+            for (int i = 0; i < pointCount; i++)
+            {
+                Vector3 src = sourcePoints[i];
+                Vector3 dst = targetPoints[i];
+                Vector3 pred = transformMatrix.MultiplyPoint3x4(src);
+                float err = Vector3.Distance(pred, dst);
+                residuals.Add(err);
+                sumSq += err * err;
+                if (err > maxErr)
+                {
+                    maxErr = err;
+                }
+
+                string label = (i < orderedLabels.Count && !string.IsNullOrWhiteSpace(orderedLabels[i]))
+                    ? orderedLabels[i]
+                    : $"P{i + 1}";
+                pointLabels.Add(label);
+                sourceRows.Add(new float[] { src.x, src.y, src.z });
+                targetRows.Add(new float[] { dst.x, dst.y, dst.z });
+                transformedRows.Add(new float[] { pred.x, pred.y, pred.z });
+            }
+            float rms = Mathf.Sqrt(sumSq / Mathf.Max(1, pointCount));
+
+            int appliedModels = ApplyTransformToRegistrationModels(transformMatrix);
+            if (appliedModels <= 0)
+            {
+                string failMessage = "no_registration_models_applied";
+                SetIcpQualityFailed(failMessage);
+                SetRegisterQualityFailed(failMessage);
+                SetStep12RegisterState("failed", failMessage, false, pointCount, rms, maxErr, safeCmdId);
+                ClearStep12TransformSnapshot();
+                message = failMessage;
+                return false;
+            }
+
+            SetRegisterQualitySuccess(pointCount, rms, maxErr, residuals, pointLabels, sourceRows, targetRows, transformedRows);
+            SetStep12TransformSnapshot(transformMatrix, transformedRows);
+            SetIcpQualitySuccess(
+                Mathf.Max(1, executedIterations),
+                Mathf.Max(pointCount, icpUsedPoints),
+                refined ? icpRms : rms,
+                refined ? icpMax : maxErr,
+                false,
+                refined ? "ok_facial_4pt_refined" : "ok_facial_4pt");
+            string okMessage = $"ok_facial_4pt:{sourceModelName}";
+            SetStep12RegisterState("done", okMessage, true, pointCount, rms, maxErr, safeCmdId);
+            message = okMessage;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            string err = string.IsNullOrWhiteSpace(ex.Message) ? "icp_exception" : ex.Message;
+            SetIcpQualityFailed(err);
+            SetRegisterQualityFailed(err);
+            SetStep12RegisterState("failed", err, false, 0, 0f, 0f, safeCmdId);
+            ClearStep12TransformSnapshot();
+            message = err;
+            return false;
+        }
+    }
+
     bool TryGetProbeReferencePosition(out Vector3 position)
     {
         GameObject cube = GameObject.Find("V2/Cube");
@@ -1695,7 +2920,7 @@ public class ModelReceiverServer : MonoBehaviour
     public void SetOpacity(string modelName,string childName,float opacity) {
         UnityMainThreadDispatcher.Instance().Enqueue(() =>
         {
-            if (loadedModels.TryGetValue(modelName, out GameObject model))
+            if (EnsureModelStore().TryGet(modelName, out GameObject model))
             {
                 Transform childTransform = model.transform.Find(childName);
                 if (childTransform != null)
@@ -2183,6 +3408,7 @@ public class ModelReceiverServer : MonoBehaviour
                     continue;
                 }
                 var c = renderer.material.color;
+                Vector3 p = child.position;
                 var row = new Dictionary<string, object>
                 {
                     ["model_name"] = parent,
@@ -2193,15 +3419,54 @@ public class ModelReceiverServer : MonoBehaviour
                     ["b"] = c.b,
                     ["a"] = c.a,
                     ["opacity_state"] = OpacityStateLabel(c.a),
+                    ["x_m"] = p.x,
+                    ["y_m"] = p.y,
+                    ["z_m"] = p.z,
+                    ["position_m"] = new float[] { p.x, p.y, p.z },
                 };
                 if (string.Equals(parent, "mark_points", StringComparison.OrdinalIgnoreCase))
                 {
                     float radiusMm = Mathf.Abs(child.localScale.x) * 0.5f;
                     row["radius_mm"] = radiusMm;
                     row["is_mark_point"] = true;
+                    row["point_group"] = "source_mark_points";
                 }
                 children.Add(row);
             }
+        }
+
+        foreach (var go in SourcePointObjectsSnapshot())
+        {
+            if (go == null)
+            {
+                continue;
+            }
+            var renderer = go.GetComponent<MeshRenderer>();
+            if (renderer == null || renderer.material == null)
+            {
+                continue;
+            }
+            var c = renderer.material.color;
+            Vector3 p = go.transform.position;
+            float radiusMm = Mathf.Abs(go.transform.localScale.x) * 500.0f;
+            children.Add(new Dictionary<string, object>
+            {
+                ["model_name"] = "source_points",
+                ["child_name"] = go.name,
+                ["name"] = $"source_points/{go.name}",
+                ["r"] = c.r,
+                ["g"] = c.g,
+                ["b"] = c.b,
+                ["a"] = c.a,
+                ["opacity_state"] = OpacityStateLabel(c.a),
+                ["x_m"] = p.x,
+                ["y_m"] = p.y,
+                ["z_m"] = p.z,
+                ["position_m"] = new float[] { p.x, p.y, p.z },
+                ["radius_mm"] = radiusMm,
+                ["is_mark_point"] = true,
+                ["point_group"] = "source_mark_points",
+            });
         }
 
         return new Dictionary<string, object>
@@ -2250,6 +3515,10 @@ public class ModelReceiverServer : MonoBehaviour
                 rms_error_m = registerQualityCache.rms_error_m,
                 max_error_m = registerQualityCache.max_error_m,
                 residuals_m = new List<float>(registerQualityCache.residuals_m ?? new List<float>()),
+                point_labels = new List<string>(registerQualityCache.point_labels ?? new List<string>()),
+                source_points_m = ClonePointRows(registerQualityCache.source_points_m),
+                target_points_m = ClonePointRows(registerQualityCache.target_points_m),
+                transformed_points_m = ClonePointRows(registerQualityCache.transformed_points_m),
                 server_ms = registerQualityCache.server_ms,
             };
         }
@@ -2260,6 +3529,27 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 ["index"] = i + 1,
                 ["residual_m"] = s.residuals_m[i]
+            });
+        }
+        var pointDetails = new List<Dictionary<string, object>>();
+        int detailCount = Math.Max(
+            Math.Max(s.source_points_m != null ? s.source_points_m.Count : 0, s.target_points_m != null ? s.target_points_m.Count : 0),
+            Math.Max(s.transformed_points_m != null ? s.transformed_points_m.Count : 0, s.residuals_m != null ? s.residuals_m.Count : 0)
+        );
+        for (int i = 0; i < detailCount; i++)
+        {
+            string label = (s.point_labels != null && i < s.point_labels.Count && !string.IsNullOrWhiteSpace(s.point_labels[i]))
+                ? s.point_labels[i]
+                : $"P{i + 1}";
+            float residual = (s.residuals_m != null && i < s.residuals_m.Count) ? s.residuals_m[i] : 0f;
+            pointDetails.Add(new Dictionary<string, object>
+            {
+                ["index"] = i + 1,
+                ["label"] = label,
+                ["residual_m"] = residual,
+                ["source_point_m"] = GetPointRowOrZero(s.source_points_m, i),
+                ["mock_point_m"] = GetPointRowOrZero(s.target_points_m, i),
+                ["transformed_point_m"] = GetPointRowOrZero(s.transformed_points_m, i),
             });
         }
         return new Dictionary<string, object>
@@ -2273,8 +3563,39 @@ public class ModelReceiverServer : MonoBehaviour
             ["max_error_m"] = s.max_error_m,
             ["residuals"] = residuals,
             ["residual_count"] = residuals.Count,
+            ["point_details"] = pointDetails,
+            ["source_points_m"] = s.source_points_m ?? new List<float[]>(),
+            ["mock_points_m"] = s.target_points_m ?? new List<float[]>(),
+            ["transformed_points_m"] = s.transformed_points_m ?? new List<float[]>(),
             ["quality_server_ms"] = s.server_ms,
         };
+    }
+
+    static List<float[]> ClonePointRows(List<float[]> rows)
+    {
+        var cloned = new List<float[]>();
+        if (rows == null)
+        {
+            return cloned;
+        }
+        foreach (var row in rows)
+        {
+            if (row == null || row.Length < 3)
+            {
+                continue;
+            }
+            cloned.Add(new float[] { row[0], row[1], row[2] });
+        }
+        return cloned;
+    }
+
+    static float[] GetPointRowOrZero(List<float[]> rows, int index)
+    {
+        if (rows != null && index >= 0 && index < rows.Count && rows[index] != null && rows[index].Length >= 3)
+        {
+            return new float[] { rows[index][0], rows[index][1], rows[index][2] };
+        }
+        return new float[] { 0f, 0f, 0f };
     }
 
     Dictionary<string, object> GetIcpQualityResponse()
@@ -2537,11 +3858,23 @@ public class ModelReceiverServer : MonoBehaviour
             registerQualityCache.rms_error_m = 0f;
             registerQualityCache.max_error_m = 0f;
             registerQualityCache.residuals_m = new List<float>();
+            registerQualityCache.point_labels = new List<string>();
+            registerQualityCache.source_points_m = new List<float[]>();
+            registerQualityCache.target_points_m = new List<float[]>();
+            registerQualityCache.transformed_points_m = new List<float[]>();
             registerQualityCache.server_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
     }
 
-    void SetRegisterQualitySuccess(int usedPoints, float rmsErrorM, float maxErrorM, List<float> residualsM)
+    void SetRegisterQualitySuccess(
+        int usedPoints,
+        float rmsErrorM,
+        float maxErrorM,
+        List<float> residualsM,
+        List<string> pointLabels = null,
+        List<float[]> sourcePointsM = null,
+        List<float[]> targetPointsM = null,
+        List<float[]> transformedPointsM = null)
     {
         lock (registerQualityLock)
         {
@@ -2551,6 +3884,10 @@ public class ModelReceiverServer : MonoBehaviour
             registerQualityCache.rms_error_m = rmsErrorM;
             registerQualityCache.max_error_m = maxErrorM;
             registerQualityCache.residuals_m = residualsM ?? new List<float>();
+            registerQualityCache.point_labels = pointLabels != null ? new List<string>(pointLabels) : new List<string>();
+            registerQualityCache.source_points_m = ClonePointRows(sourcePointsM);
+            registerQualityCache.target_points_m = ClonePointRows(targetPointsM);
+            registerQualityCache.transformed_points_m = ClonePointRows(transformedPointsM);
             registerQualityCache.server_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
     }
@@ -2836,38 +4173,28 @@ public class ModelReceiverServer : MonoBehaviour
 
         if (!TryCollectIcpSourcePoints(256, out var sourcePoints, out string sourceModelName, out string sourceErr))
         {
-            SetIcpQualityFailed(sourceErr ?? "icp_source_not_ready");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = true,
-                ["type"] = "icp_refine_ack",
-                ["status"] = "done",
-                ["icp_ok"] = false,
-                ["message"] = sourceErr ?? "icp_source_not_ready",
-            };
+            string message = sourceErr ?? "icp_source_not_ready";
+            SetIcpQualityFailed(message);
+            return CreateIcpRefineFailureAck(message);
         }
 
         if (!TryBuildIcpTargetPoints(sourcePoints, out var targetPoints, out bool usedMockTarget, out string targetErr))
         {
-            SetIcpQualityFailed(targetErr ?? "icp_target_not_ready");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = true,
-                ["type"] = "icp_refine_ack",
-                ["status"] = "done",
-                ["icp_ok"] = false,
-                ["message"] = targetErr ?? "icp_target_not_ready",
-                ["source_model"] = sourceModelName,
-                ["source_points"] = sourcePoints.Count,
-                ["target_points"] = 0,
-            };
+            string message = targetErr ?? "icp_target_not_ready";
+            SetIcpQualityFailed(message);
+            return CreateIcpRefineFailureAck(
+                message,
+                sourceModelName,
+                sourcePoints.Count,
+                0);
         }
 
-        if (!TryRunIcp(
+        if (!TryRunIcpWithOptionalMockRetry(
             sourcePoints,
-            targetPoints,
+            ref targetPoints,
             iterations,
             maxCorrM,
+            ref usedMockTarget,
             out Matrix4x4 refinedMatrix,
             out int usedPoints,
             out int executedIterations,
@@ -2875,66 +4202,27 @@ public class ModelReceiverServer : MonoBehaviour
             out float maxErrorM,
             out string icpErr))
         {
-            bool retriedWithMock = false;
-            if (mockModeEnabled && !usedMockTarget)
-            {
-                var mockTargets = BuildMockTargetPointsFromSource(sourcePoints, Mathf.Clamp(sourcePoints.Count / 2, 16, 128));
-                if (mockTargets.Count >= 3)
-                {
-                    retriedWithMock = TryRunIcp(
-                        sourcePoints,
-                        mockTargets,
-                        iterations,
-                        maxCorrM,
-                        out refinedMatrix,
-                        out usedPoints,
-                        out executedIterations,
-                        out rmsErrorM,
-                        out maxErrorM,
-                        out icpErr);
-                    if (retriedWithMock)
-                    {
-                        targetPoints = mockTargets;
-                        usedMockTarget = true;
-                    }
-                }
-            }
-
-            if (!retriedWithMock)
-            {
-                SetIcpQualityFailed(icpErr ?? "icp_failed");
-                return new Dictionary<string, object>
-                {
-                    ["ok"] = true,
-                    ["type"] = "icp_refine_ack",
-                    ["status"] = "done",
-                    ["icp_ok"] = false,
-                    ["message"] = icpErr ?? "icp_failed",
-                    ["source_model"] = sourceModelName,
-                    ["source_points"] = sourcePoints.Count,
-                    ["target_points"] = targetPoints.Count,
-                    ["iterations"] = executedIterations,
-                };
-            }
+            string message = icpErr ?? "icp_failed";
+            SetIcpQualityFailed(message);
+            return CreateIcpRefineFailureAck(
+                message,
+                sourceModelName,
+                sourcePoints.Count,
+                targetPoints.Count,
+                executedIterations);
         }
 
         int appliedModels = ApplyTransformToRegistrationModels(refinedMatrix);
         if (appliedModels <= 0)
         {
             SetIcpQualityFailed("icp_no_registration_models_applied");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = true,
-                ["type"] = "icp_refine_ack",
-                ["status"] = "done",
-                ["icp_ok"] = false,
-                ["message"] = "icp_no_registration_models_applied",
-                ["source_model"] = sourceModelName,
-                ["source_points"] = sourcePoints.Count,
-                ["target_points"] = targetPoints.Count,
-                ["iterations"] = executedIterations,
-                ["used_points"] = usedPoints,
-            };
+            return CreateIcpRefineFailureAck(
+                "icp_no_registration_models_applied",
+                sourceModelName,
+                sourcePoints.Count,
+                targetPoints.Count,
+                executedIterations,
+                usedPoints);
         }
 
         string msg = usedMockTarget ? "ok_mock_target" : "ok";
@@ -2944,23 +4232,147 @@ public class ModelReceiverServer : MonoBehaviour
             $"used={usedPoints}, iter={executedIterations}, rms={rmsErrorM * 1000f:F2}mm, max={maxErrorM * 1000f:F2}mm, mock={usedMockTarget}, applied={appliedModels}"
         );
 
+        return CreateIcpRefineSuccessAck(
+            msg,
+            sourceModelName,
+            sourcePoints.Count,
+            targetPoints.Count,
+            usedPoints,
+            executedIterations,
+            rmsErrorM,
+            maxErrorM,
+            usedMockTarget,
+            appliedModels,
+            maxCorrM * 1000f);
+    }
+
+    bool TryRunIcpWithOptionalMockRetry(
+        List<Vector3> sourcePoints,
+        ref List<Vector3> targetPoints,
+        int iterations,
+        float maxCorrM,
+        ref bool usedMockTarget,
+        out Matrix4x4 refinedMatrix,
+        out int usedPoints,
+        out int executedIterations,
+        out float rmsErrorM,
+        out float maxErrorM,
+        out string icpErr)
+    {
+        if (TryRunIcp(
+            sourcePoints,
+            targetPoints,
+            iterations,
+            maxCorrM,
+            out refinedMatrix,
+            out usedPoints,
+            out executedIterations,
+            out rmsErrorM,
+            out maxErrorM,
+            out icpErr))
+        {
+            return true;
+        }
+
+        if (!mockModeEnabled || usedMockTarget)
+        {
+            return false;
+        }
+
+        var mockTargets = BuildMockTargetPointsFromSource(sourcePoints, Mathf.Clamp(sourcePoints.Count / 2, 16, 128));
+        if (mockTargets.Count < 3)
+        {
+            return false;
+        }
+
+        bool retriedWithMock = TryRunIcp(
+            sourcePoints,
+            mockTargets,
+            iterations,
+            maxCorrM,
+            out refinedMatrix,
+            out usedPoints,
+            out executedIterations,
+            out rmsErrorM,
+            out maxErrorM,
+            out icpErr);
+        if (retriedWithMock)
+        {
+            targetPoints = mockTargets;
+            usedMockTarget = true;
+        }
+        return retriedWithMock;
+    }
+
+    Dictionary<string, object> CreateIcpRefineFailureAck(
+        string message,
+        string sourceModel = null,
+        int sourcePoints = -1,
+        int targetPoints = -1,
+        int iterations = -1,
+        int usedPoints = -1)
+    {
+        var response = new Dictionary<string, object>
+        {
+            ["type"] = "icp_refine_ack",
+            ["ok"] = true,
+            ["status"] = "done",
+            ["icp_ok"] = false,
+            ["message"] = string.IsNullOrWhiteSpace(message) ? "icp_failed" : message,
+        };
+        if (!string.IsNullOrWhiteSpace(sourceModel))
+        {
+            response["source_model"] = sourceModel;
+        }
+        if (sourcePoints >= 0)
+        {
+            response["source_points"] = sourcePoints;
+        }
+        if (targetPoints >= 0)
+        {
+            response["target_points"] = targetPoints;
+        }
+        if (iterations >= 0)
+        {
+            response["iterations"] = iterations;
+        }
+        if (usedPoints >= 0)
+        {
+            response["used_points"] = usedPoints;
+        }
+        return response;
+    }
+
+    Dictionary<string, object> CreateIcpRefineSuccessAck(
+        string message,
+        string sourceModel,
+        int sourcePoints,
+        int targetPoints,
+        int usedPoints,
+        int iterations,
+        float rmsErrorM,
+        float maxErrorM,
+        bool usedMockTarget,
+        int appliedModels,
+        float maxCorrMm)
+    {
         return new Dictionary<string, object>
         {
-            ["ok"] = true,
             ["type"] = "icp_refine_ack",
+            ["ok"] = true,
             ["status"] = "done",
             ["icp_ok"] = true,
-            ["message"] = msg,
-            ["source_model"] = sourceModelName,
-            ["source_points"] = sourcePoints.Count,
-            ["target_points"] = targetPoints.Count,
+            ["message"] = message ?? "ok",
+            ["source_model"] = sourceModel ?? string.Empty,
+            ["source_points"] = sourcePoints,
+            ["target_points"] = targetPoints,
             ["used_points"] = usedPoints,
-            ["iterations"] = executedIterations,
+            ["iterations"] = iterations,
             ["rms_error_m"] = rmsErrorM,
             ["max_error_m"] = maxErrorM,
             ["used_mock_target"] = usedMockTarget,
             ["applied_models"] = appliedModels,
-            ["max_corr_mm"] = maxCorrM * 1000f,
+            ["max_corr_mm"] = maxCorrMm,
         };
     }
 
@@ -3590,42 +5002,16 @@ public class ModelReceiverServer : MonoBehaviour
 
     string GetRuntimeStatePath()
     {
-        return Path.Combine(persistentRootPath, RuntimeStateFileName);
+        return EnsureRuntimeStatePersistence().GetRuntimeStatePath();
     }
 
     string GetRuntimeStateModelsDirPath()
     {
-        return Path.Combine(persistentRootPath, RuntimeStateModelsDirName);
+        return EnsureRuntimeStatePersistence().GetRuntimeStateModelsDirPath();
     }
 
     int SnapshotRuntimeModelFiles(RuntimeState state)
     {
-        if (state == null)
-        {
-            return 0;
-        }
-        int copied = 0;
-        string snapshotDir = GetRuntimeStateModelsDirPath();
-        Directory.CreateDirectory(snapshotDir);
-        foreach (var oldFile in Directory.GetFiles(snapshotDir))
-        {
-            File.Delete(oldFile);
-        }
-
-        var filesToCopy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string nameTxt = Path.Combine(persistentRootPath, "name.txt");
-        if (File.Exists(nameTxt))
-        {
-            filesToCopy.Add(nameTxt);
-            state.model_file_entries.Add(new RuntimeModelFile
-            {
-                model_name = "name_mapping",
-                file_name = "name.txt",
-                source_path = nameTxt,
-                snapshot_name = "name.txt"
-            });
-        }
-
         var modelSourceSnapshot = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         lock (loadedModelPathLock)
         {
@@ -3635,176 +5021,44 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
 
+        List<string> modelNames;
         lock (loadedModelsLock)
         {
-            foreach (var modelName in loadedModels.Keys)
-            {
-                if (string.IsNullOrWhiteSpace(modelName))
-                {
-                    continue;
-                }
-                string resolved = null;
-                if (modelSourceSnapshot.TryGetValue(modelName, out var sourcePath) && File.Exists(sourcePath))
-                {
-                    resolved = sourcePath;
-                }
-                else
-                {
-                    string exact = Path.Combine(persistentRootPath, modelName + ".obj");
-                    if (File.Exists(exact))
-                    {
-                        resolved = exact;
-                    }
-                    else
-                    {
-                        foreach (var candidate in Directory.GetFiles(persistentRootPath, "*.obj"))
-                        {
-                            if (string.Equals(Path.GetFileNameWithoutExtension(candidate), modelName, StringComparison.OrdinalIgnoreCase))
-                            {
-                                resolved = candidate;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(resolved) || !File.Exists(resolved))
-                {
-                    continue;
-                }
-
-                filesToCopy.Add(resolved);
-                string fileName = Path.GetFileName(resolved);
-                state.model_file_entries.Add(new RuntimeModelFile
-                {
-                    model_name = modelName,
-                    file_name = fileName,
-                    source_path = resolved,
-                    snapshot_name = fileName
-                });
-            }
+            modelNames = loadedModels.Keys
+                .Where(k => !string.IsNullOrWhiteSpace(k))
+                .ToList();
         }
-
-        foreach (var src in filesToCopy)
-        {
-            if (!File.Exists(src))
-            {
-                continue;
-            }
-            string dst = Path.Combine(snapshotDir, Path.GetFileName(src));
-            File.Copy(src, dst, true);
-            state.model_files.Add(Path.GetFileName(src));
-            copied++;
-        }
-        return copied;
+        return EnsureRuntimeStatePersistence().SnapshotRuntimeModelFiles(state, modelSourceSnapshot, modelNames);
     }
 
     int RestoreRuntimeModelFiles(RuntimeState state)
     {
-        if (state == null)
-        {
-            return 0;
-        }
-
-        string snapshotDir = GetRuntimeStateModelsDirPath();
-        int loaded = 0;
-
-        List<RuntimeModelFile> entries;
-        if (state.model_file_entries != null && state.model_file_entries.Count > 0)
-        {
-            entries = state.model_file_entries
-                .Where(e => e != null && !string.IsNullOrWhiteSpace(e.file_name))
-                .OrderBy(e => string.Equals(e.file_name, "name.txt", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ToList();
-        }
-        else
-        {
-            entries = (state.model_files ?? new List<string>())
-                .Where(f => !string.IsNullOrWhiteSpace(f))
-                .Select(f => new RuntimeModelFile
-                {
-                    model_name = Path.GetFileNameWithoutExtension(f).ToLowerInvariant(),
-                    file_name = Path.GetFileName(f),
-                    source_path = string.Empty,
-                    snapshot_name = Path.GetFileName(f),
-                })
-                .OrderBy(e => string.Equals(e.file_name, "name.txt", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ToList();
-        }
-
-        foreach (var entry in entries)
-        {
-            string full = ResolveRuntimeModelFilePath(entry, snapshotDir);
-            if (!File.Exists(full))
-            {
-                Debug.LogWarning($"⚠️ Runtime state model file missing: file={entry.file_name}, source={entry.source_path}, snapshot={entry.snapshot_name}");
-                continue;
-            }
-
-            if (entry.file_name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
-            {
-                if (string.Equals(Path.GetFileName(entry.file_name), "name.txt", StringComparison.OrdinalIgnoreCase))
-                {
-                    int nameCount = 0;
-                    lock (skinChildNames)
-                    {
-                        skinChildNames.Clear();
-                        skinChildNames.AddRange(File.ReadAllLines(full)
-                            .Where(l => !string.IsNullOrWhiteSpace(l))
-                            .Select(l => l.Trim()));
-                        nameCount = skinChildNames.Count;
-                    }
-                    Debug.Log("📃 name.txt restored with " + nameCount + " names.");
-                    GameObject skinObj = null;
-                    lock (loadedModelsLock)
-                    {
-                        loadedModels.TryGetValue("skin", out skinObj);
-                    }
-                    if (skinObj != null)
-                    {
-                        ApplySkinChildNamesIfAvailable(skinObj);
-                        RefreshModelVisualCache("skin");
-                        RebuildModelInfoCache("skin", skinObj);
-                    }
-                    loaded++;
-                }
-                continue;
-            }
-
-            if (entry.file_name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
-            {
-                LoadAndShowModel(full, Path.GetFileName(entry.file_name));
-                loaded++;
-            }
-        }
-        return loaded;
+        return EnsureRuntimeStatePersistence().RestoreRuntimeModelFiles(
+            state,
+            RestoreNameMappingFromFile,
+            (fullPath, fileName) => LoadAndShowModel(fullPath, fileName));
     }
 
-    string ResolveRuntimeModelFilePath(RuntimeModelFile entry, string snapshotDir)
+    void RestoreNameMappingFromFile(string fullPath)
     {
-        if (entry == null)
+        int nameCount = 0;
+        lock (skinChildNames)
         {
-            return string.Empty;
+            skinChildNames.Clear();
+            skinChildNames.AddRange(File.ReadAllLines(fullPath)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Select(l => l.Trim()));
+            nameCount = skinChildNames.Count;
         }
-        if (!string.IsNullOrWhiteSpace(entry.source_path) && File.Exists(entry.source_path))
+        Debug.Log("📃 name.txt restored with " + nameCount + " names.");
+        GameObject skinObj = null;
+        EnsureModelStore().TryGet("skin", out skinObj);
+        if (skinObj != null)
         {
-            return entry.source_path;
+            ApplySkinChildNamesIfAvailable(skinObj);
+            RefreshModelVisualCache("skin");
+            RebuildModelInfoCache("skin", skinObj);
         }
-
-        string snap = !string.IsNullOrWhiteSpace(entry.snapshot_name)
-            ? Path.Combine(snapshotDir, entry.snapshot_name)
-            : string.Empty;
-        if (!string.IsNullOrWhiteSpace(snap) && File.Exists(snap))
-        {
-            return snap;
-        }
-
-        string byName = Path.Combine(snapshotDir, entry.file_name ?? string.Empty);
-        if (File.Exists(byName))
-        {
-            return byName;
-        }
-        return string.Empty;
     }
 
     void CollectRuntimeChildVisuals(RuntimeState state)
@@ -3988,33 +5242,25 @@ public class ModelReceiverServer : MonoBehaviour
             int modelFiles = SnapshotRuntimeModelFiles(state);
             state.saved_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            string path = GetRuntimeStatePath();
-            File.WriteAllText(path, JsonConvert.SerializeObject(state, Formatting.Indented), Encoding.UTF8);
+            if (!EnsureRuntimeStatePersistence().TrySave(state, out string path, out string saveError))
+            {
+                return ControlResponseBuilder.AckFailed("save_runtime_state_ack", saveError);
+            }
             Debug.Log($"💾 Runtime state saved: {path}");
             Announce("保存状态成功");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = true,
-                ["type"] = "save_runtime_state_ack",
-                ["status"] = "done",
-                ["file"] = path,
-                ["points"] = state.points.Count,
-                ["model_files"] = modelFiles,
-                ["model_visuals"] = state.model_visuals.Count,
-                ["child_visuals"] = state.child_visuals.Count,
-                ["model_file_entries"] = state.model_file_entries.Count
-            };
+            var resp = ControlResponseBuilder.AckDone("save_runtime_state_ack");
+            resp["file"] = path;
+            resp["points"] = state.points.Count;
+            resp["model_files"] = modelFiles;
+            resp["model_visuals"] = state.model_visuals.Count;
+            resp["child_visuals"] = state.child_visuals.Count;
+            resp["model_file_entries"] = state.model_file_entries.Count;
+            return resp;
         }
         catch (Exception ex)
         {
             Debug.LogError($"❌ Save runtime state failed: {ex}");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = false,
-                ["type"] = "save_runtime_state_ack",
-                ["status"] = "failed",
-                ["error"] = "save_runtime_state_failed"
-            };
+            return ControlResponseBuilder.AckFailed("save_runtime_state_ack", "save_runtime_state_failed");
         }
     }
 
@@ -4034,36 +5280,22 @@ public class ModelReceiverServer : MonoBehaviour
 
     Dictionary<string, object> LoadRuntimeStateCore(bool explicitCall)
     {
-        string path = GetRuntimeStatePath();
-        if (!File.Exists(path))
+        if (!EnsureRuntimeStatePersistence().TryLoad(out var state, out string path, out string loadError))
         {
+            if (!explicitCall && string.Equals(loadError, "runtime_state_not_found", StringComparison.Ordinal))
+            {
+                return ControlResponseBuilder.MinimalError("runtime_state_not_found");
+            }
+
             if (explicitCall)
             {
-                return new Dictionary<string, object>
-                {
-                    ["ok"] = false,
-                    ["type"] = "load_runtime_state_ack",
-                    ["status"] = "failed",
-                    ["error"] = "runtime_state_not_found"
-                };
+                return ControlResponseBuilder.AckFailed("load_runtime_state_ack", loadError);
             }
-            return new Dictionary<string, object> { ["ok"] = false, ["error"] = "runtime_state_not_found" };
+            return ControlResponseBuilder.MinimalError(loadError);
         }
 
         try
         {
-            var state = JsonConvert.DeserializeObject<RuntimeState>(File.ReadAllText(path, Encoding.UTF8));
-            if (state == null)
-            {
-                return new Dictionary<string, object>
-                {
-                    ["ok"] = false,
-                    ["type"] = "load_runtime_state_ack",
-                    ["status"] = "failed",
-                    ["error"] = "runtime_state_parse_failed"
-                };
-            }
-
             SetPendingVisualRestore(state);
 
             while (pointStack.Count > 0)
@@ -4105,28 +5337,18 @@ public class ModelReceiverServer : MonoBehaviour
 
             Debug.Log($"📂 Runtime state loaded: {path}, points={addedPointCount}");
             Announce("读取状态成功");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = true,
-                ["type"] = "load_runtime_state_ack",
-                ["status"] = "done",
-                ["file"] = path,
-                ["points"] = addedPointCount,
-                ["model_files"] = restoredModelFiles,
-                ["pending_model_visuals"] = pendingModelVisualRestore.Count,
-                ["pending_child_visual_models"] = pendingChildVisualRestore.Count
-            };
+            var resp = ControlResponseBuilder.AckDone("load_runtime_state_ack");
+            resp["file"] = path;
+            resp["points"] = addedPointCount;
+            resp["model_files"] = restoredModelFiles;
+            resp["pending_model_visuals"] = pendingModelVisualRestore.Count;
+            resp["pending_child_visual_models"] = pendingChildVisualRestore.Count;
+            return resp;
         }
         catch (Exception ex)
         {
             Debug.LogError($"❌ Load runtime state failed: {ex}");
-            return new Dictionary<string, object>
-            {
-                ["ok"] = false,
-                ["type"] = "load_runtime_state_ack",
-                ["status"] = "failed",
-                ["error"] = "load_runtime_state_failed"
-            };
+            return ControlResponseBuilder.AckFailed("load_runtime_state_ack", "load_runtime_state_failed");
         }
     }
 
@@ -4477,10 +5699,7 @@ public class ModelReceiverServer : MonoBehaviour
             return null;
         }
         GameObject model = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(modelName.ToLowerInvariant(), out model);
-        }
+        EnsureModelStore().TryGet(modelName.ToLowerInvariant(), out model);
         if (model == null)
         {
             return null;
@@ -4572,10 +5791,7 @@ public class ModelReceiverServer : MonoBehaviour
     void ApplyModelColor(string modelName, Color targetColor)
     {
         GameObject model = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(modelName, out model);
-        }
+        EnsureModelStore().TryGet(modelName, out model);
         if (model == null)
         {
             Debug.LogWarning($"⚠️ set_model_color: model not found: {modelName}");
@@ -4596,10 +5812,7 @@ public class ModelReceiverServer : MonoBehaviour
     void ApplyModelOpacity(string modelName, float alpha)
     {
         GameObject model = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(modelName, out model);
-        }
+        EnsureModelStore().TryGet(modelName, out model);
         if (model == null)
         {
             Debug.LogWarning($"⚠️ cycle_model_opacity: model not found: {modelName}");
@@ -4626,10 +5839,7 @@ public class ModelReceiverServer : MonoBehaviour
     void RefreshModelVisualCache(string modelName)
     {
         GameObject model = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(modelName, out model);
-        }
+        EnsureModelStore().TryGet(modelName, out model);
         if (model == null)
         {
             return;
@@ -4820,13 +6030,34 @@ public class ModelReceiverServer : MonoBehaviour
 
     void ListenForHeartbeat()
     {
-        heartbeatListener = new TcpListener(IPAddress.Any, heartbeatPort);
-        heartbeatListener.Start();
-        while (true)
+        try
         {
-            TcpClient client = heartbeatListener.AcceptTcpClient();
-            lock (connectionLock) heartbeatClients.Add(client);
-            ThreadPool.QueueUserWorkItem(SendHeartbeat, client);
+            heartbeatListener = new TcpListener(IPAddress.Any, heartbeatPort);
+            heartbeatListener.Start();
+            while (legacyServerRunning)
+            {
+                try
+                {
+                    TcpClient client = heartbeatListener.AcceptTcpClient();
+                    lock (connectionLock) heartbeatClients.Add(client);
+                    ThreadPool.QueueUserWorkItem(SendHeartbeat, client);
+                }
+                catch (SocketException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (!legacyServerRunning)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (legacyServerRunning)
+            {
+                Debug.LogError("❌ Heartbeat listener failed: " + ex.Message);
+            }
         }
     }
 
@@ -4838,7 +6069,7 @@ public class ModelReceiverServer : MonoBehaviour
 
         try
         {
-            while (true)
+            while (legacyServerRunning && client.Connected)
             {
                 string json;
                 lock (modelInfoLock)
@@ -4900,6 +6131,7 @@ public class ModelReceiverServer : MonoBehaviour
 
         string namePath = Path.Combine(normalizedFolder, "name.txt");
         string skinPath = Path.Combine(normalizedFolder, "skin.obj");
+        string markObjPath = Path.Combine(normalizedFolder, "mark.obj");
         string markJsonPath = Path.Combine(normalizedFolder, "mark_points.json");
         string markCsvPath = Path.Combine(normalizedFolder, "mark_points.csv");
 
@@ -4913,13 +6145,17 @@ public class ModelReceiverServer : MonoBehaviour
             message = $"skin_missing: {skinPath}";
             return false;
         }
+        bool hasMarkObj = File.Exists(markObjPath);
         bool hasMarkJson = File.Exists(markJsonPath);
         bool hasMarkCsv = File.Exists(markCsvPath);
-        if (!hasMarkJson && !hasMarkCsv)
+        if (!hasMarkObj && !hasMarkJson && !hasMarkCsv)
         {
-            message = $"mark_data_missing: {markJsonPath} | {markCsvPath}";
+            message = $"mark_data_missing: {markObjPath} | {markJsonPath} | {markCsvPath}";
             return false;
         }
+
+        SetStep11MockState("idle", 0, 4, "assets_reloaded");
+        ResetStep12RegisterState("assets_reloaded");
 
         try
         {
@@ -4936,11 +6172,28 @@ public class ModelReceiverServer : MonoBehaviour
 
             // 先加载 skin，再加载 mark 数据；skin 加载后会按 name.txt 重命名子模型。
             LoadAndShowModel(skinPath, "skin.obj");
-            string pointPath = hasMarkJson ? markJsonPath : markCsvPath;
-            string pointName = Path.GetFileName(pointPath);
+
             RemoveLoadedModelByName("mark");
-            LoadMarkPointData(pointPath, pointName);
-            message = $"ok: {normalizedFolder}, points={pointName}";
+            RemoveLoadedModelByName("marker");
+            RemoveLoadedModelByName("mark_points");
+
+            var loadedMarkSources = new List<string>();
+            if (hasMarkObj)
+            {
+                LoadAndShowModel(markObjPath, "mark.obj");
+                loadedMarkSources.Add("mark.obj");
+            }
+
+            if (hasMarkJson || hasMarkCsv)
+            {
+                string pointPath = hasMarkJson ? markJsonPath : markCsvPath;
+                string pointName = Path.GetFileName(pointPath);
+                LoadMarkPointData(pointPath, pointName);
+                loadedMarkSources.Add(pointName);
+            }
+
+            string loadedMarkText = loadedMarkSources.Count > 0 ? string.Join("+", loadedMarkSources) : "none";
+            message = $"ok: {normalizedFolder}, points={loadedMarkText}";
 
             return true;
         }
@@ -4956,20 +6209,12 @@ public class ModelReceiverServer : MonoBehaviour
     {
         string modelName = Path.GetFileNameWithoutExtension(fileName).ToLower();
         Debug.Log($"🎯 LoadAndShowModel: {fileName} -> {modelName}");
+        var store = EnsureModelStore();
 
-        GameObject oldObj = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(modelName, out oldObj);
-        }
-        if (oldObj != null)
+        if (store.Remove(modelName, out GameObject oldObj) && oldObj != null)
         {
             Debug.Log($"🗑️ Destroying old model: {modelName}");
             Destroy(oldObj);
-            lock (loadedModelsLock)
-            {
-                loadedModels.Remove(modelName);
-            }
             lock (modelVisualLock)
             {
                 modelVisualCache.Remove(modelName);
@@ -4992,6 +6237,7 @@ public class ModelReceiverServer : MonoBehaviour
     {
         Debug.Log($"⏳ DelayedLoadModel started for: {modelName}");
         yield return new WaitForEndOfFrame();
+        var store = EnsureModelStore();
 
         Debug.Log($"📦 Loading OBJ from: {path}");
         GameObject model = new Dummiesman.OBJLoader().Load(path);
@@ -5017,7 +6263,6 @@ public class ModelReceiverServer : MonoBehaviour
             model.transform.position = new Vector3(0f, 0f, 1.5f);
             Debug.LogWarning("⚠️ Camera.main is null, fallback position applied");
         }
-        model.transform.rotation = Quaternion.Euler(-90, 180, 0);
         model.transform.localScale = Vector3.one * 0.001f;
         DisableModelColliders(model);
 
@@ -5025,10 +6270,7 @@ public class ModelReceiverServer : MonoBehaviour
         Debug.Log($"🔄 Model rotation: {model.transform.rotation.eulerAngles}");
         Debug.Log($"📏 Model scale: {model.transform.localScale}");
 
-        lock (loadedModelsLock)
-        {
-            loadedModels[modelName] = model;
-        }
+        store.Upsert(modelName, model);
         lock (loadedModelPathLock)
         {
             loadedModelPathCache[modelName] = path;
@@ -5079,11 +6321,8 @@ public class ModelReceiverServer : MonoBehaviour
         {
             GameObject markObj = null;
             GameObject markPointsObj = null;
-            lock (loadedModelsLock)
-            {
-                loadedModels.TryGetValue("mark", out markObj);
-                loadedModels.TryGetValue("mark_points", out markPointsObj);
-            }
+            store.TryGet("mark", out markObj);
+            store.TryGet("mark_points", out markPointsObj);
             if (markObj != null)
             {
                 AlignMarkToSkinIfReady(markObj);
@@ -5113,7 +6352,6 @@ public class ModelReceiverServer : MonoBehaviour
         }
 
         markObj.transform.position = skinModel.transform.position;
-        markObj.transform.rotation = skinModel.transform.rotation;
         markObj.transform.localScale = skinModel.transform.localScale;
         Debug.Log("✅ mark 已对齐到 skin");
     }
@@ -5164,18 +6402,10 @@ public class ModelReceiverServer : MonoBehaviour
             return;
         }
 
-        GameObject oldObj = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue("mark_points", out oldObj);
-        }
-        if (oldObj != null)
+        var store = EnsureModelStore();
+        if (store.Remove("mark_points", out GameObject oldObj) && oldObj != null)
         {
             Destroy(oldObj);
-            lock (loadedModelsLock)
-            {
-                loadedModels.Remove("mark_points");
-            }
             lock (modelVisualLock)
             {
                 modelVisualCache.Remove("mark_points");
@@ -5185,50 +6415,52 @@ public class ModelReceiverServer : MonoBehaviour
                 loadedModelPathCache.Remove("mark_points");
             }
         }
-
-        var model = new GameObject("mark_points");
+        ClearSourcePointObjects(destroyObjects: true);
         Transform anchor = null;
-        lock (loadedModelsLock)
+        if (store.TryGet("skin", out var skinObj) && skinObj != null)
         {
-            if (loadedModels.TryGetValue("skin", out var skinObj) && skinObj != null)
-            {
-                anchor = skinObj.transform;
-            }
-            else if (loadedModels.TryGetValue("mark", out var markObj) && markObj != null)
-            {
-                anchor = markObj.transform;
-            }
+            anchor = skinObj.transform;
+        }
+        else if (store.TryGet("mark", out var markObj) && markObj != null)
+        {
+            anchor = markObj.transform;
         }
 
+        // Source points are standalone world-space objects, but keep the same
+        // coordinate conversion as legacy mark_points parent:
+        // world = origin + local_mm * parent_scale (no parent rotation).
+        Vector3 markPointsOrigin;
+        Vector3 markPointsScale;
         if (anchor != null)
         {
-            model.transform.position = anchor.position;
-            model.transform.rotation = anchor.rotation;
-            model.transform.localScale = anchor.localScale;
+            markPointsOrigin = anchor.position;
+            markPointsScale = anchor.localScale;
         }
         else
         {
             Camera cam = Camera.main;
             if (cam != null)
             {
-                model.transform.position = cam.transform.position + cam.transform.forward * 1.5f;
+                markPointsOrigin = cam.transform.position + cam.transform.forward * 1.5f;
             }
             else
             {
-                model.transform.position = new Vector3(0f, 0f, 1.5f);
+                markPointsOrigin = new Vector3(0f, 0f, 1.5f);
             }
-            model.transform.rotation = Quaternion.Euler(-90f, 180f, 0f);
-            model.transform.localScale = Vector3.one * 0.001f;
+            markPointsScale = Vector3.one * 0.001f;
         }
 
+        var childrenInfo = new List<Dictionary<string, object>>();
         int idx = 0;
         foreach (var p in points)
         {
             GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            sphere.name = string.IsNullOrWhiteSpace(p.name) ? $"P{idx + 1}" : p.name;
-            sphere.transform.SetParent(model.transform, false);
-            sphere.transform.localPosition = p.position_mm;
-            sphere.transform.localScale = Vector3.one * Mathf.Max(1.0f, markPointRadiusMm * 2.0f);
+            string baseName = string.IsNullOrWhiteSpace(p.name) ? $"P{idx + 1}" : p.name;
+            sphere.name = $"src_{baseName}";
+            Vector3 worldPos = markPointsOrigin + Vector3.Scale(p.position_mm, markPointsScale);
+            sphere.transform.position = worldPos;
+            float diameterMm = Mathf.Max(1.0f, markPointRadiusMm * 2.0f);
+            sphere.transform.localScale = Vector3.Scale(Vector3.one * diameterMm, markPointsScale);
             var renderer = sphere.GetComponent<Renderer>();
             if (renderer != null)
             {
@@ -5239,18 +6471,31 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 collider.enabled = false;
             }
+            lock (sourcePointObjects)
+            {
+                sourcePointObjects.Add(sphere);
+            }
+            var entry = new Dictionary<string, object>
+            {
+                ["name"] = sphere.name,
+                ["x_m"] = sphere.transform.position.x,
+                ["y_m"] = sphere.transform.position.y,
+                ["z_m"] = sphere.transform.position.z,
+            };
+            if (renderer != null && renderer.material != null)
+            {
+                var c = renderer.material.color;
+                entry["color"] = new float[] { c.r, c.g, c.b };
+                entry["alpha"] = c.a;
+            }
+            childrenInfo.Add(entry);
             idx++;
         }
 
-        lock (loadedModelsLock)
-        {
-            loadedModels["mark_points"] = model;
-        }
         lock (loadedModelPathLock)
         {
             loadedModelPathCache["mark_points"] = path;
         }
-        RefreshModelVisualCache("mark_points");
 
         lock (requiredPointsLock)
         {
@@ -5260,25 +6505,9 @@ public class ModelReceiverServer : MonoBehaviour
             markLoadedCache = true;
             markChildCountCache = points.Count;
         }
-
-        AlignMarkPointsToSkinIfReady(model);
-
-        var childrenInfo = new List<Dictionary<string, object>>();
-        foreach (Transform child in model.transform)
-        {
-            var entry = new Dictionary<string, object> { ["name"] = child.name };
-            var renderer = child.GetComponent<MeshRenderer>();
-            if (renderer != null && renderer.material != null)
-            {
-                var c = renderer.material.color;
-                entry["color"] = new float[] { c.r, c.g, c.b };
-                entry["alpha"] = c.a;
-            }
-            childrenInfo.Add(entry);
-        }
         lock (modelInfoLock)
         {
-            modelInfoCache["mark_points"] = childrenInfo;
+            modelInfoCache["source_points"] = childrenInfo;
         }
 
         Debug.Log($"✅ Mark point data loaded: file={fileName}, count={points.Count}");
@@ -5298,7 +6527,6 @@ public class ModelReceiverServer : MonoBehaviour
         }
 
         markPointsObj.transform.position = skinModel.transform.position;
-        markPointsObj.transform.rotation = skinModel.transform.rotation;
         markPointsObj.transform.localScale = skinModel.transform.localScale;
         Debug.Log("✅ mark_points 已对齐到 skin");
     }
@@ -5310,15 +6538,7 @@ public class ModelReceiverServer : MonoBehaviour
             return;
         }
         string key = modelName.Trim().ToLowerInvariant();
-        GameObject oldObj = null;
-        lock (loadedModelsLock)
-        {
-            loadedModels.TryGetValue(key, out oldObj);
-            if (oldObj != null)
-            {
-                loadedModels.Remove(key);
-            }
-        }
+        EnsureModelStore().Remove(key, out GameObject oldObj);
         if (oldObj != null)
         {
             Destroy(oldObj);
@@ -5331,7 +6551,11 @@ public class ModelReceiverServer : MonoBehaviour
         {
             loadedModelPathCache.Remove(key);
         }
-        if (key == "mark" || key == "marker" || key == "mark_points")
+        if (key == "mark_points" || key == "source_points")
+        {
+            ClearSourcePointObjects(destroyObjects: true);
+        }
+        if (key == "mark" || key == "marker" || key == "mark_points" || key == "source_points")
         {
             ResetRequiredPointsCache();
         }
@@ -5621,10 +6845,11 @@ public class ModelReceiverServer : MonoBehaviour
         });
     }
 
+    [Obsolete("Legacy register path kept for compatibility. Use HandleRegister instead.")]
     void HandleRegiste2r()
     {
         GameObject markModel, skinModel;
-        if (!loadedModels.TryGetValue("mark", out markModel) || !loadedModels.TryGetValue("skin", out skinModel))
+        if (!EnsureModelStore().TryGet("mark", out markModel) || !EnsureModelStore().TryGet("skin", out skinModel))
         {
             Debug.LogError("❌ mark 或 skin 模型未加载");
             return;
@@ -5862,8 +7087,7 @@ public class ModelReceiverServer : MonoBehaviour
 
     public GameObject GetModel(string name)
     {
-        name = name.ToLower();
-        if (loadedModels.TryGetValue(name, out GameObject model))
+        if (EnsureModelStore().TryGet(name, out GameObject model))
         {
             return model;
         }
@@ -6053,28 +7277,50 @@ public class ModelReceiverServer : MonoBehaviour
         float targetRadius = Mathf.Clamp(radiusMm, 0.5f, 20.0f);
         markPointRadiusMm = targetRadius;
 
-        GameObject model = GetModel("mark_points");
-        if (model == null)
-        {
-            message = "mark_points_not_loaded";
-            return false;
-        }
-
         int updated = 0;
-        float diameter = targetRadius * 2.0f;
-        foreach (Transform child in model.transform)
+        float diameterM = targetRadius * 2.0f * 0.001f;
+        var sourceSnapshot = SourcePointObjectsSnapshot();
+        foreach (var go in sourceSnapshot)
         {
-            if (child == null)
+            if (go == null)
             {
                 continue;
             }
             if (!string.IsNullOrWhiteSpace(childName) &&
-                !string.Equals(child.name, childName, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(go.name, childName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            child.localScale = Vector3.one * diameter;
+            go.transform.localScale = Vector3.one * diameterM;
             updated++;
+        }
+
+        if (updated <= 0)
+        {
+            GameObject model = GetModel("mark_points");
+            if (model != null)
+            {
+                float diameterLegacy = targetRadius * 2.0f;
+                foreach (Transform child in model.transform)
+                {
+                    if (child == null)
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(childName) &&
+                        !string.Equals(child.name, childName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    child.localScale = Vector3.one * diameterLegacy;
+                    updated++;
+                }
+                if (updated > 0)
+                {
+                    RefreshModelVisualCache("mark_points");
+                    RebuildModelInfoCache("mark_points", model);
+                }
+            }
         }
 
         if (updated <= 0)
@@ -6083,8 +7329,6 @@ public class ModelReceiverServer : MonoBehaviour
             return false;
         }
 
-        RefreshModelVisualCache("mark_points");
-        RebuildModelInfoCache("mark_points", model);
         message = $"ok: updated={updated}, radius_mm={targetRadius:F2}";
         return true;
     }
@@ -6105,8 +7349,48 @@ public class ModelReceiverServer : MonoBehaviour
         return info;
     }
 
+    void CloseHeartbeatClients()
+    {
+        lock (connectionLock)
+        {
+            foreach (var client in heartbeatClients.ToArray())
+            {
+                try
+                {
+                    client?.Close();
+                }
+                catch (Exception ex)
+                {
+                    VerboseWarn("⚠️ Close heartbeat client failed: " + ex.Message);
+                }
+            }
+            heartbeatClients.Clear();
+        }
+    }
+
+    void JoinThreadSafe(Thread thread, string threadName)
+    {
+        if (thread == null || Thread.CurrentThread == thread)
+        {
+            return;
+        }
+
+        try
+        {
+            if (thread.IsAlive)
+            {
+                thread.Join(500);
+            }
+        }
+        catch (Exception ex)
+        {
+            VerboseWarn($"⚠️ Join thread failed [{threadName}]: {ex.Message}");
+        }
+    }
+
     void OnApplicationQuit()
     {
+        legacyServerRunning = false;
         try
         {
             SaveRuntimeStateResponse();
@@ -6115,12 +7399,18 @@ public class ModelReceiverServer : MonoBehaviour
         {
             Debug.LogWarning("⚠️ Save runtime state on quit failed: " + ex.Message);
         }
+        if (step11MockCoroutine != null)
+        {
+            StopCoroutine(step11MockCoroutine);
+            step11MockCoroutine = null;
+        }
         listener?.Stop();
         controlListener?.Stop();
         heartbeatListener?.Stop();
-        listenerThread?.Abort();
-        controlThread?.Abort();
-        heartbeatThread?.Abort();
+        CloseHeartbeatClients();
+        JoinThreadSafe(listenerThread, "listener");
+        JoinThreadSafe(controlThread, "control");
+        JoinThreadSafe(heartbeatThread, "heartbeat");
     }
 
 #if ENABLE_WINMD_SUPPORT && !UNITY_EDITOR

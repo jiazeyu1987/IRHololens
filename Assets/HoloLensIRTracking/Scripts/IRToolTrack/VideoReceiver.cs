@@ -1,5 +1,4 @@
-﻿using System;
-using System.IO;
+using System;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -8,73 +7,149 @@ using UnityEngine.UI;
 
 public class VideoReceiver : MonoBehaviour
 {
+    private const long MaxFrameBytes = 8 * 1024 * 1024;
+
+    [Header("Receiver Settings")]
     public int videoPort = 9300;
+
+    [Header("Optional Scene References")]
+    [SerializeField] private RawImage videoDisplayRef;
+    [SerializeField] private string videoPanelName = "VideoPanel";
+
     private Thread videoThread;
+    private volatile bool running;
+    private TcpListener videoListener;
     private RawImage videoDisplay;
+    private Texture2D reusableTexture;
 
     void Start()
     {
-        //Debug.Log("[VideoReceiver] Start() called.");
-
-        // 查找 RawImage 组件
-        GameObject panel = GameObject.Find("VideoPanel");
-        if (panel == null)
-        {
-            //Debug.LogError("[VideoReceiver] GameObject 'VideoPanel' not found in the scene.");
-            return;
-        }
-
-        videoDisplay = panel.GetComponent<RawImage>();
+        videoDisplay = ResolveVideoDisplay();
         if (videoDisplay == null)
         {
-            //Debug.LogError("[VideoReceiver] RawImage component not found on 'VideoPanel'.");
+            Debug.LogWarning("[VideoReceiver] RawImage target was not found. Receiver will stay idle.");
             return;
         }
 
-        // 初始化 RawImage 状态
         videoDisplay.color = Color.white;
         videoDisplay.texture = Texture2D.blackTexture;
-
-        // 启动监听线程
-        videoThread = new Thread(ListenForVideo);
-        videoThread.IsBackground = true;
-        videoThread.Start();
-
-        //Debug.Log("[VideoReceiver] Initialized and listening on port " + videoPort);
+        StartReceiver();
     }
 
     void OnApplicationQuit()
     {
-        //Debug.Log("[VideoReceiver] Application quitting. Aborting thread...");
+        StopReceiver();
+    }
+
+    void OnDestroy()
+    {
+        StopReceiver();
+
+        if (videoDisplay != null && videoDisplay.texture == reusableTexture)
+        {
+            videoDisplay.texture = Texture2D.blackTexture;
+        }
+
+        if (reusableTexture != null)
+        {
+            Destroy(reusableTexture);
+            reusableTexture = null;
+        }
+    }
+
+    RawImage ResolveVideoDisplay()
+    {
+        if (videoDisplayRef != null)
+        {
+            return videoDisplayRef;
+        }
+        if (string.IsNullOrWhiteSpace(videoPanelName))
+        {
+            return null;
+        }
+
+        GameObject panel = GameObject.Find(videoPanelName);
+        return panel != null ? panel.GetComponent<RawImage>() : null;
+    }
+
+    void StartReceiver()
+    {
+        if (running)
+        {
+            return;
+        }
+
+        running = true;
+        videoThread = new Thread(ListenForVideo) { IsBackground = true };
+        videoThread.Start();
+    }
+
+    void StopReceiver()
+    {
+        running = false;
+
         try
         {
-            videoThread?.Abort();
+            videoListener?.Stop();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            //Debug.LogWarning("[VideoReceiver] Failed to abort thread: " + e.Message);
+            Debug.LogWarning("[VideoReceiver] Stop listener failed: " + ex.Message);
+        }
+        finally
+        {
+            videoListener = null;
+        }
+
+        try
+        {
+            if (videoThread != null && videoThread.IsAlive && Thread.CurrentThread != videoThread)
+            {
+                videoThread.Join(500);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("[VideoReceiver] Join video thread failed: " + ex.Message);
+        }
+        finally
+        {
+            videoThread = null;
         }
     }
 
     void ListenForVideo()
     {
-        //Debug.Log("[VideoReceiver] ListenForVideo() started.");
+        try
+        {
+            videoListener = new TcpListener(IPAddress.Any, videoPort);
+            videoListener.Start();
+        }
+        catch (Exception ex)
+        {
+            running = false;
+            Debug.LogWarning("[VideoReceiver] Failed to start listener: " + ex.Message);
+            return;
+        }
 
-        TcpListener videoListener = new TcpListener(IPAddress.Any, videoPort);
-        videoListener.Start();
-        //Debug.Log("[VideoReceiver] Waiting for incoming connections...");
-
-        while (true)
+        while (running)
         {
             try
             {
                 TcpClient client = videoListener.AcceptTcpClient();
-                //Debug.Log("[VideoReceiver] Client connected from " + client.Client.RemoteEndPoint.ToString());
                 ThreadPool.QueueUserWorkItem(HandleVideoClient, client);
             }
-            catch (Exception)
+            catch (SocketException) when (!running)
             {
-                //Debug.LogError("[VideoReceiver] AcceptTcpClient failed: " + ex.Message);
+                break;
+            }
+            catch (ObjectDisposedException) when (!running)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[VideoReceiver] AcceptTcpClient failed: " + ex.Message);
             }
         }
     }
@@ -82,48 +157,64 @@ public class VideoReceiver : MonoBehaviour
     void HandleVideoClient(object obj)
     {
         TcpClient client = obj as TcpClient;
+        if (client == null)
+        {
+            return;
+        }
+
         using (client)
         using (NetworkStream stream = client.GetStream())
         {
             try
             {
                 byte[] sizeBuffer = new byte[8];
-                if (!ReadExact(stream, sizeBuffer, 8))
+                if (!ReadExact(stream, sizeBuffer, sizeBuffer.Length))
                 {
-                    //Debug.LogWarning("[VideoReceiver] Failed to read image size.");
                     return;
                 }
 
                 if (BitConverter.IsLittleEndian)
+                {
                     Array.Reverse(sizeBuffer);
+                }
 
                 long imageSize = BitConverter.ToInt64(sizeBuffer, 0);
-                //Debug.Log("[VideoReceiver] Expecting image data of size: " + imageSize + " bytes");
+                if (imageSize <= 0 || imageSize > MaxFrameBytes)
+                {
+                    Debug.LogWarning($"[VideoReceiver] Invalid image size: {imageSize}");
+                    return;
+                }
 
                 byte[] imageData = new byte[imageSize];
                 if (!ReadExact(stream, imageData, (int)imageSize))
                 {
-                    //Debug.LogWarning("[VideoReceiver] Failed to read image payload.");
                     return;
                 }
 
                 UnityMainThreadDispatcher.Instance().Enqueue(() =>
                 {
-                    Texture2D newTexture = new Texture2D(2, 2, TextureFormat.RGB24, false);
-                    bool loaded = newTexture.LoadImage(imageData, false);
-                    if (!loaded)
+                    if (!running || videoDisplay == null)
                     {
-                        //Debug.LogError("[VideoReceiver] Failed to decode image data into texture.");
                         return;
                     }
 
-                    videoDisplay.texture = newTexture;
-                    //Debug.Log("[VideoReceiver] Image successfully displayed. Size: " + newTexture.width + "x" + newTexture.height);
+                    if (reusableTexture == null)
+                    {
+                        reusableTexture = new Texture2D(2, 2, TextureFormat.RGB24, false);
+                    }
+
+                    if (!reusableTexture.LoadImage(imageData, false))
+                    {
+                        Debug.LogWarning("[VideoReceiver] Failed to decode image data into texture.");
+                        return;
+                    }
+
+                    videoDisplay.texture = reusableTexture;
                 });
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                //Debug.LogError("[VideoReceiver] Exception while handling client: " + ex.Message);
+                Debug.LogWarning("[VideoReceiver] Exception while handling client: " + ex.Message);
             }
         }
     }
@@ -134,27 +225,13 @@ public class VideoReceiver : MonoBehaviour
         while (offset < count)
         {
             int read = stream.Read(buffer, offset, count - offset);
-            if (read == 0)
+            if (read <= 0)
             {
-                //Debug.LogWarning("[VideoReceiver] Stream closed unexpectedly while reading.");
                 return false;
             }
+
             offset += read;
         }
         return true;
-    }
-
-    void SaveReceivedImage(byte[] bytes)
-    {
-        try
-        {
-            string path = Path.Combine(Application.persistentDataPath, "lastFrame.png");
-            File.WriteAllBytes(path, bytes);
-            //Debug.Log("[VideoReceiver] Image saved to: " + path);
-        }
-        catch (Exception)
-        {
-            //Debug.LogError("[VideoReceiver] Failed to save image: " + ex.Message);
-        }
     }
 }

@@ -3,9 +3,7 @@ using UnityEngine.UI;
 using TMPro;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System;
-using System.Linq;
 using IRToolTrack;
 using System.Collections;
 
@@ -16,6 +14,12 @@ public class IRTrackingUIManager : MonoBehaviour
     public bool showMockTestPanel = true;
     public float mockPanelWidth = 250f;
     public float mockPanelHeight = 170f;
+    [Header("Optional Scene References")]
+    public TMP_Text ipMessageTextRef;
+    public TMP_Text infoMessageTextRef;
+    public GameObject fixedMessageRef;
+    public GameObject videoCanvasRef;
+    public Camera sceneCamera;
 
     private TMP_Text ipText;
     private TMP_Text infoText;
@@ -24,6 +28,10 @@ public class IRTrackingUIManager : MonoBehaviour
     private string localIPAddress;
     private float updateInterval = 1.0f;
     private float lastUpdateTime;
+    private static readonly Color LightTextColor = new Color(0.8f, 1.0f, 0.8f, 1.0f);
+    private static readonly Color ChildDarkGreen = new Color(0.05f, 0.15f, 0.1f, 1.0f);
+    private static readonly Color PanelDarkGreen = new Color(0.05f, 0.15f, 0.1f, 1.0f);
+    private static readonly Color NamedPanelDarkGreen = new Color(0.08f, 0.2f, 0.12f, 1.0f);
 
     void Start()
     {
@@ -33,8 +41,8 @@ public class IRTrackingUIManager : MonoBehaviour
         Debug.Log("✅ Application.runInBackground = true");
 
         // 查找现有的 UI 元素
-        ipText = FindTextComponent("IPMessage");
-        infoText = FindTextComponent("InfoMessage");
+        ipText = ipMessageTextRef != null ? ipMessageTextRef : FindTextComponent("IPMessage");
+        infoText = infoMessageTextRef != null ? infoMessageTextRef : FindTextComponent("InfoMessage");
 
         // 获取本机IP
         localIPAddress = GetLocalIPAddress();
@@ -49,6 +57,11 @@ public class IRTrackingUIManager : MonoBehaviour
         // 获取 model server（可选）
         if (modelServer == null)
             modelServer = FindObjectOfType<ModelReceiverServer>();
+
+        if (fixedMessageRef == null)
+            fixedMessageRef = GameObject.Find("FixedMessage");
+        if (videoCanvasRef == null)
+            videoCanvasRef = GameObject.Find("VideoCanvas");
 
         CleanupLegacyUiWarnings();
         HideVideoCanvas();
@@ -70,11 +83,12 @@ public class IRTrackingUIManager : MonoBehaviour
         yield return null;
         try
         {
-            GameObject fixedMessage = GameObject.Find("FixedMessage");
+            GameObject fixedMessage = ResolveNamedObject(fixedMessageRef, "FixedMessage");
             if (fixedMessage == null)
             {
                 yield break;
             }
+            fixedMessageRef = fixedMessage;
 
             var canvasRenderer = fixedMessage.GetComponent<CanvasRenderer>();
             if (canvasRenderer != null)
@@ -98,6 +112,19 @@ public class IRTrackingUIManager : MonoBehaviour
         {
             Debug.LogWarning("⚠️ CleanupLegacyUiWarnings failed: " + ex.Message);
         }
+    }
+
+    GameObject ResolveNamedObject(GameObject preferred, string fallbackName)
+    {
+        if (preferred != null)
+        {
+            return preferred;
+        }
+        if (string.IsNullOrWhiteSpace(fallbackName))
+        {
+            return null;
+        }
+        return GameObject.Find(fallbackName);
     }
 
     void Update()
@@ -133,9 +160,10 @@ public class IRTrackingUIManager : MonoBehaviour
 
     void HideVideoCanvas()
     {
-        GameObject videoCanvas = GameObject.Find("VideoCanvas");
+        GameObject videoCanvas = ResolveNamedObject(videoCanvasRef, "VideoCanvas");
         if (videoCanvas != null)
         {
+            videoCanvasRef = videoCanvas;
             videoCanvas.SetActive(false);
             Debug.Log("✅ VideoCanvas hidden");
         }
@@ -147,146 +175,134 @@ public class IRTrackingUIManager : MonoBehaviour
 
     void SetupPanelBackground()
     {
-        // 设置 Camera 背景为黑色
-        Camera mainCamera = Camera.main;
-        if (mainCamera != null)
-        {
-            // 设置为纯色背景，而不是 Skybox
-            mainCamera.clearFlags = CameraClearFlags.SolidColor;
+        ConfigureCameraBackground();
 
-            // 设置黑色背景
-            mainCamera.backgroundColor = Color.black;
-
-            Debug.Log($"✅ Set Camera background to black");
-        }
-
-        // 查找所有 Canvas 下的 UI 元素
         Canvas[] canvases = FindObjectsOfType<Canvas>();
-        Debug.Log($"Found {canvases.Length} canvas(es)");
-
         foreach (Canvas canvas in canvases)
         {
-            Debug.Log($"Canvas: {canvas.name}, RenderMode: {canvas.renderMode}");
-
-            // 获取 Canvas 下所有的子对象
-            int childCount = canvas.transform.childCount;
-            Debug.Log($"Canvas has {childCount} children:");
-
-            for (int i = 0; i < childCount; i++)
-            {
-                Transform child = canvas.transform.GetChild(i);
-                Debug.Log($"  [{i}] {child.name}");
-
-                // 检查是否有 Image 组件
-                Image childImage = child.GetComponent<Image>();
-                if (childImage != null)
-                {
-                    Debug.Log($"      Has Image component, color: {childImage.color}");
-
-                    // 如果是黑色或接近黑色，改为深绿色
-                    if (childImage.color.r < 0.1f && childImage.color.g < 0.1f && childImage.color.b < 0.1f)
-                    {
-                        Color childGreen = new Color(0.05f, 0.15f, 0.1f, childImage.color.a);
-                        childImage.color = childGreen;
-                        Debug.Log($"      ✅ Changed from black to dark green");
-                    }
-                }
-
-                // 检查 TMP_Text 组件
-                TMP_Text text = child.GetComponent<TMP_Text>();
-                if (text != null)
-                {
-                    Debug.Log($"      Has TMP_Text: \"{text.text.Substring(0, Math.Min(20, text.text.Length))}\"");
-                }
-
-                // 检查是否有 Text 组件（legacy）
-                UnityEngine.UI.Text legacyText = child.GetComponent<UnityEngine.UI.Text>();
-                if (legacyText != null)
-                {
-                    Debug.Log($"      Has Text component, color: {legacyText.color}");
-                }
-            }
-
-            // 查找或创建背景 Panel
-            Transform backgroundTransform = canvas.transform.Find("BackgroundPanel");
-
-            GameObject backgroundPanel;
-            if (backgroundTransform == null)
-            {
-                // 创建背景 Panel 作为 Canvas 的第一个子对象
-                backgroundPanel = new GameObject("BackgroundPanel");
-                backgroundPanel.transform.SetParent(canvas.transform, false);
-                backgroundPanel.transform.SetAsFirstSibling(); // 确保在最底层
-
-                // 添加 RectTransform
-                RectTransform rectTransform = backgroundPanel.AddComponent<RectTransform>();
-                rectTransform.anchorMin = new Vector2(0, 0);
-                rectTransform.anchorMax = new Vector2(1, 1);
-                rectTransform.pivot = new Vector2(0.5f, 0.5f);
-                rectTransform.sizeDelta = Vector2.zero; // 填满整个 Canvas
-
-                // 设置为最底层
-                backgroundPanel.transform.SetAsFirstSibling();
-
-                Debug.Log($"✅ Created background panel for {canvas.name}");
-            }
-            else
-            {
-                backgroundPanel = backgroundTransform.gameObject;
-                Debug.Log($"✅ Found existing background panel in {canvas.name}");
-            }
-
-            // 添加或获取 Image 组件
-            Image backgroundImage = backgroundPanel.GetComponent<Image>();
-            if (backgroundImage == null)
-            {
-                backgroundImage = backgroundPanel.AddComponent<Image>();
-            }
-
-            // 设置深绿色背景
-            Color panelGreen = new Color(0.05f, 0.15f, 0.1f, 1.0f);
-            backgroundImage.color = panelGreen;
-
-            // 设置为背景（不阻挡射线）
-            backgroundImage.raycastTarget = false;
-
-            Debug.Log($"✅ BackgroundPanel Image color set to: {backgroundImage.color}");
+            NormalizeDarkCanvasChildren(canvas);
+            EnsureCanvasBackgroundPanel(canvas);
         }
 
-        // 同时也尝试设置所有现有 Panel 的背景
-        GameObject[] allObjects = FindObjectsOfType<GameObject>(true);
-        int panelCount = 0;
-        foreach (GameObject obj in allObjects)
-        {
-            if (obj.name.Contains("Panel") || obj.name.Contains("panel"))
-            {
-                // 跳过我们刚创建的背景
-                if (obj.name == "BackgroundPanel")
-                    continue;
-
-                Image img = obj.GetComponent<Image>();
-                if (img != null && obj.transform.parent != null)
-                {
-                    Canvas parentCanvas = obj.transform.parent.GetComponentInParent<Canvas>();
-                    if (parentCanvas != null)
-                    {
-                        // 如果是黑色，改为深绿色
-                        if (img.color.r < 0.1f && img.color.g < 0.1f && img.color.b < 0.1f)
-                        {
-                            Color otherPanelGreen = new Color(0.08f, 0.2f, 0.12f, img.color.a);
-                            img.color = otherPanelGreen;
-                            panelCount++;
-                            Debug.Log($"✅ Set {obj.name} from black to dark green");
-                        }
-                    }
-                }
-            }
-        }
-
+        int panelCount = RecolorNamedPanelsInScene();
         if (panelCount > 0)
         {
             Debug.Log($"✅ Set {panelCount} additional panel(s) from black to dark green");
         }
+    }
+
+    void ConfigureCameraBackground()
+    {
+        Camera targetCamera = sceneCamera != null ? sceneCamera : Camera.main;
+        if (targetCamera == null)
+        {
+            return;
+        }
+
+        targetCamera.clearFlags = CameraClearFlags.SolidColor;
+        targetCamera.backgroundColor = Color.black;
+    }
+
+    void NormalizeDarkCanvasChildren(Canvas canvas)
+    {
+        if (canvas == null)
+        {
+            return;
+        }
+
+        int childCount = canvas.transform.childCount;
+        for (int i = 0; i < childCount; i++)
+        {
+            Transform child = canvas.transform.GetChild(i);
+            Image childImage = child.GetComponent<Image>();
+            if (childImage == null || !IsNearBlack(childImage.color))
+            {
+                continue;
+            }
+
+            Color next = ChildDarkGreen;
+            next.a = childImage.color.a;
+            childImage.color = next;
+        }
+    }
+
+    void EnsureCanvasBackgroundPanel(Canvas canvas)
+    {
+        if (canvas == null)
+        {
+            return;
+        }
+
+        Transform backgroundTransform = canvas.transform.Find("BackgroundPanel");
+        GameObject backgroundPanel = backgroundTransform != null
+            ? backgroundTransform.gameObject
+            : CreateBackgroundPanel(canvas);
+
+        Image backgroundImage = backgroundPanel.GetComponent<Image>();
+        if (backgroundImage == null)
+        {
+            backgroundImage = backgroundPanel.AddComponent<Image>();
+        }
+        backgroundImage.color = PanelDarkGreen;
+        backgroundImage.raycastTarget = false;
+    }
+
+    GameObject CreateBackgroundPanel(Canvas canvas)
+    {
+        GameObject backgroundPanel = new GameObject("BackgroundPanel");
+        backgroundPanel.transform.SetParent(canvas.transform, false);
+        backgroundPanel.transform.SetAsFirstSibling();
+
+        RectTransform rectTransform = backgroundPanel.AddComponent<RectTransform>();
+        rectTransform.anchorMin = new Vector2(0, 0);
+        rectTransform.anchorMax = new Vector2(1, 1);
+        rectTransform.pivot = new Vector2(0.5f, 0.5f);
+        rectTransform.sizeDelta = Vector2.zero;
+        return backgroundPanel;
+    }
+
+    int RecolorNamedPanelsInScene()
+    {
+        GameObject[] allObjects = FindObjectsOfType<GameObject>(true);
+        int panelCount = 0;
+        foreach (GameObject obj in allObjects)
+        {
+            if (obj == null)
+            {
+                continue;
+            }
+            if (!obj.name.Contains("Panel") && !obj.name.Contains("panel"))
+            {
+                continue;
+            }
+            if (obj.name == "BackgroundPanel")
+            {
+                continue;
+            }
+
+            Image img = obj.GetComponent<Image>();
+            if (img == null || obj.transform.parent == null)
+            {
+                continue;
+            }
+
+            Canvas parentCanvas = obj.transform.parent.GetComponentInParent<Canvas>();
+            if (parentCanvas == null || !IsNearBlack(img.color))
+            {
+                continue;
+            }
+
+            Color next = NamedPanelDarkGreen;
+            next.a = img.color.a;
+            img.color = next;
+            panelCount++;
+        }
+        return panelCount;
+    }
+
+    bool IsNearBlack(Color color)
+    {
+        return color.r < 0.1f && color.g < 0.1f && color.b < 0.1f;
     }
 
     void UpdateAllInfo()
@@ -295,9 +311,7 @@ public class IRTrackingUIManager : MonoBehaviour
         if (ipText != null)
         {
             ipText.text = $"IP: {localIPAddress}\nPort: 9000/9100/9200";
-
-            // 设置文本颜色为浅绿色，确保可读性
-            ipText.color = new Color(0.8f, 1.0f, 0.8f, 1.0f);
+            ipText.color = LightTextColor;
         }
 
         // 更新详细信息（如果存在 InfoMessage）
@@ -337,7 +351,7 @@ public class IRTrackingUIManager : MonoBehaviour
             }
 
             infoText.text = info;
-            infoText.color = new Color(0.8f, 1.0f, 0.8f, 1.0f); // 浅绿色文本
+            infoText.color = LightTextColor;
         }
     }
 
@@ -398,7 +412,10 @@ public class IRTrackingUIManager : MonoBehaviour
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("⚠️ Failed to resolve local IP: " + ex.Message);
+        }
         return localIP;
     }
 }

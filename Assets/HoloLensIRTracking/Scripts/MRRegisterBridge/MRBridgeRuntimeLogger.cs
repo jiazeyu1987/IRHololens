@@ -33,22 +33,35 @@ namespace MRRegisterBridge
 
         private readonly List<RuntimeEvent> _events = new List<RuntimeEvent>();
         private float _nextClientStatsTime;
+        private bool _subscribed;
+        private int _eventCapacity = 100;
 
         public int EventCount => _events.Count;
 
         private void OnEnable()
         {
-            Subscribe();
+            RefreshEventCapacity();
+            EnsureBridgeClient();
+            SubscribeIfNeeded();
             _nextClientStatsTime = Time.unscaledTime + Mathf.Max(0.2f, clientStatsIntervalSeconds);
         }
 
         private void OnDisable()
         {
-            Unsubscribe();
+            UnsubscribeIfNeeded();
+        }
+
+        private void OnDestroy()
+        {
+            UnsubscribeIfNeeded();
         }
 
         private void Update()
         {
+            RefreshEventCapacity();
+            EnsureBridgeClient();
+            SubscribeIfNeeded();
+
             if (!capturePeriodicClientStats || bridgeClient == null)
             {
                 return;
@@ -78,6 +91,19 @@ namespace MRRegisterBridge
         public void Clear()
         {
             _events.Clear();
+        }
+
+        private void RefreshEventCapacity()
+        {
+            _eventCapacity = Mathf.Max(100, maxEntries);
+        }
+
+        private void EnsureBridgeClient()
+        {
+            if (bridgeClient == null)
+            {
+                bridgeClient = FindObjectOfType<MRRegisterBridgeClient>();
+            }
         }
 
         public bool ExportToPersistentDataPath(out string jsonlPath, out string csvPath)
@@ -157,9 +183,9 @@ namespace MRRegisterBridge
             }
         }
 
-        private void Subscribe()
+        private void SubscribeIfNeeded()
         {
-            if (bridgeClient == null)
+            if (_subscribed || bridgeClient == null)
             {
                 return;
             }
@@ -170,12 +196,18 @@ namespace MRRegisterBridge
             bridgeClient.HeartbeatReceived += OnHeartbeatReceived;
             bridgeClient.ConnectionStateChanged += OnConnectionStateChanged;
             bridgeClient.RawMessageReceived += OnRawMessageReceived;
+            _subscribed = true;
         }
 
-        private void Unsubscribe()
+        private void UnsubscribeIfNeeded()
         {
+            if (!_subscribed)
+            {
+                return;
+            }
             if (bridgeClient == null)
             {
+                _subscribed = false;
                 return;
             }
 
@@ -185,6 +217,7 @@ namespace MRRegisterBridge
             bridgeClient.HeartbeatReceived -= OnHeartbeatReceived;
             bridgeClient.ConnectionStateChanged -= OnConnectionStateChanged;
             bridgeClient.RawMessageReceived -= OnRawMessageReceived;
+            _subscribed = false;
         }
 
         private void OnTransformFrameReceived(TransformFrameMessage frame)
@@ -268,9 +301,9 @@ namespace MRRegisterBridge
             };
 
             _events.Add(e);
-            if (_events.Count > Mathf.Max(100, maxEntries))
+            if (_events.Count > _eventCapacity)
             {
-                int removeCount = _events.Count - Mathf.Max(100, maxEntries);
+                int removeCount = _events.Count - _eventCapacity;
                 _events.RemoveRange(0, removeCount);
             }
         }
@@ -286,4 +319,3 @@ namespace MRRegisterBridge
         }
     }
 }
-

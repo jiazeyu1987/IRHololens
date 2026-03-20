@@ -1259,6 +1259,7 @@ public class ModelReceiverServer : MonoBehaviour
 
     int ApplyTransformToRegistrationModels(Matrix4x4 transformMatrix)
     {
+        Quaternion deltaRotation = ExtractRigidRotationFromMatrix(transformMatrix);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "mark","marker","mark_points","skin","brain","brainmodel","mask","brainmask","brain_mask"
@@ -1282,11 +1283,11 @@ public class ModelReceiverServer : MonoBehaviour
             {
                 continue;
             }
-            int moved = ApplyTransformToModelRenderers(kv.Value, transformMatrix);
+            int moved = ApplyTransformToModelRenderers(kv.Value, transformMatrix, deltaRotation);
             if (moved > 0)
             {
                 applied++;
-                Debug.Log($"🔁 Applied registration transform to model={kv.Key}, moved_nodes={moved}");
+                Debug.Log($"🔁 Applied rigid registration transform to model={kv.Key}, moved_roots={moved}");
             }
         }
         int movedSource = ApplyTransformToSourcePointObjects(transformMatrix);
@@ -1320,44 +1321,44 @@ public class ModelReceiverServer : MonoBehaviour
         return moved;
     }
 
-    int ApplyTransformToModelRenderers(GameObject model, Matrix4x4 transformMatrix)
+    int ApplyTransformToModelRenderers(GameObject model, Matrix4x4 transformMatrix, Quaternion deltaRotation)
     {
         if (model == null)
         {
             return 0;
         }
 
-        int moved = 0;
-        foreach (var tr in model.GetComponentsInChildren<Transform>(true))
+        Transform root = model.transform;
+        if (root == null)
         {
-            if (tr == null)
-            {
-                continue;
-            }
-            if (tr != model.transform && tr.GetComponent<Renderer>() == null)
-            {
-                continue;
-            }
-            Vector3 oldPos = tr.position;
-            Vector3 newPos = transformMatrix.MultiplyPoint3x4(oldPos);
-            if (!IsFinite(newPos))
-            {
-                continue;
-            }
-            tr.position = newPos;
-            moved++;
+            return 0;
         }
 
-        if (moved <= 0)
+        Vector3 newPos = transformMatrix.MultiplyPoint3x4(root.position);
+        Quaternion newRot = deltaRotation * root.rotation;
+        if (!IsFinite(newPos) || !IsFinite(newRot))
         {
-            Vector3 newPos = transformMatrix.MultiplyPoint3x4(model.transform.position);
-            if (IsFinite(newPos))
-            {
-                model.transform.position = newPos;
-                moved = 1;
-            }
+            return 0;
         }
-        return moved;
+
+        // Apply rigid transform exactly once at model root to avoid child double-transform.
+        root.SetPositionAndRotation(newPos, newRot);
+        return 1;
+    }
+
+    Quaternion ExtractRigidRotationFromMatrix(Matrix4x4 transformMatrix)
+    {
+        Quaternion q = transformMatrix.rotation;
+        if (!IsFinite(q))
+        {
+            return Quaternion.identity;
+        }
+        float normSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        if (normSq < 1e-10f)
+        {
+            return Quaternion.identity;
+        }
+        return Quaternion.Normalize(q);
     }
 
     string ResolveHeadToolPreference(HololensCommand command)

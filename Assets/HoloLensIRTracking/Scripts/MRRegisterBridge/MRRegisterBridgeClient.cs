@@ -12,6 +12,20 @@ namespace MRRegisterBridge
 {
     public sealed class MRRegisterBridgeClient : MonoBehaviour
     {
+        private const string MessageTypeCommand = "Command";
+        private const string MessageTypeHeartbeat = "Heartbeat";
+        private const string MessageTypeDevicePose = "DevicePose";
+        private const string MessageTypeTransformFrame = "TransformFrame";
+        private const string MessageTypeSystemState = "SystemState";
+        private const string MessageTypeAck = "Ack";
+
+        private const string CommandStartStream = "start_stream";
+        private const string CommandStopStream = "stop_stream";
+        private const string CommandPause = "pause";
+        private const string CommandResume = "resume";
+
+        private const string SourceUnity = "Unity";
+
         [Header("Connection")]
         public string host = "127.0.0.1";
         public int port = 18944;
@@ -79,6 +93,7 @@ namespace MRRegisterBridge
         private string _lastConnectionError = "";
         private float _estimatedServerClockOffsetMs = float.NaN;
         private float _estimatedOneWayLatencyMs = float.NaN;
+        private int _incomingQueueCapacity = 32;
         private bool _hasPendingConnectionEvent;
         private bool _pendingConnectionUp;
         private string _pendingConnectionReason = "";
@@ -86,6 +101,7 @@ namespace MRRegisterBridge
 
         private void Start()
         {
+            RefreshQueueCapacity();
             if (autoConnect)
             {
                 Connect();
@@ -94,36 +110,16 @@ namespace MRRegisterBridge
 
         private void Update()
         {
+            RefreshQueueCapacity();
             FlushPendingConnectionEvent();
 
-            if (!IsConnected && autoConnect && Time.unscaledTime >= _nextReconnectTime)
-            {
-                Connect();
-            }
+            TickAutoReconnect();
 
             DrainIncomingQueue();
 
-            if (IsConnected && autoHeartbeat && Time.unscaledTime >= _nextHeartbeatTime)
-            {
-                _nextHeartbeatTime = Time.unscaledTime + Mathf.Max(0.1f, heartbeatIntervalSeconds);
-                SendHeartbeat();
-            }
-
-            if (IsConnected && autoSendDevicePose && devicePoseTransform != null)
-            {
-                float interval = 1.0f / Mathf.Max(1, devicePoseHz);
-                if (Time.unscaledTime >= _nextPoseTime)
-                {
-                    _nextPoseTime = Time.unscaledTime + interval;
-                    SendDevicePose(devicePoseTransform, devicePoseCoordFrom, devicePoseCoordTo, trackingState);
-                }
-            }
-
-            if (IsConnected && _pendingAutoStartStream && Time.unscaledTime >= _nextAutoStartStreamTime)
-            {
-                _pendingAutoStartStream = false;
-                StartStream();
-            }
+            TickHeartbeat();
+            TickDevicePose();
+            TickAutoStartStream();
         }
 
         private void OnDestroy()
@@ -153,22 +149,7 @@ namespace MRRegisterBridge
                 client.EndConnect(ar);
                 client.NoDelay = true;
 
-                _client = client;
-                _stream = client.GetStream();
-                _running = true;
-                _recvThread = new Thread(ReceiveLoop);
-                _recvThread.IsBackground = true;
-                _recvThread.Name = "MRRegisterBridgeClient.Receive";
-                _recvThread.Start();
-                _lastConnectionError = "";
-
-                _nextHeartbeatTime = Time.unscaledTime + 0.1f;
-                _nextPoseTime = Time.unscaledTime + 0.1f;
-                if (autoRequestStartStreamAfterConnect)
-                {
-                    _pendingAutoStartStream = true;
-                    _nextAutoStartStreamTime = Time.unscaledTime + Mathf.Max(0.0f, startStreamDelaySeconds);
-                }
+                MarkConnectedAndStartReceive(client);
                 QueueConnectionStateChange(true, "connected");
                 if (debugLog)
                 {
@@ -193,44 +174,151 @@ namespace MRRegisterBridge
             _running = false;
             _pendingAutoStartStream = false;
 
-            try
-            {
-                _stream?.Close();
-            }
-            catch
-            {
-            }
-            _stream = null;
-
-            try
-            {
-                _client?.Close();
-            }
-            catch
-            {
-            }
-            _client = null;
-
-            try
-            {
-                if (_recvThread != null && _recvThread.IsAlive)
-                {
-                    _recvThread.Join(150);
-                }
-            }
-            catch
-            {
-            }
-            _recvThread = null;
-
-            lock (_queueLock)
-            {
-                _incomingQueue.Clear();
-            }
+            CloseStreamSafe();
+            CloseClientSafe();
+            JoinReceiveThreadSafe();
+            ClearIncomingQueue();
 
             if (wasConnected)
             {
                 QueueConnectionStateChange(false, "disconnected");
+            }
+        }
+
+        private void RefreshQueueCapacity()
+        {
+            _incomingQueueCapacity = Math.Max(32, maxIncomingQueue);
+        }
+
+        private void TickAutoReconnect()
+        {
+            if (!IsConnected && autoConnect && Time.unscaledTime >= _nextReconnectTime)
+            {
+                Connect();
+            }
+        }
+
+        private void TickHeartbeat()
+        {
+            if (!IsConnected || !autoHeartbeat)
+            {
+                return;
+            }
+            if (Time.unscaledTime < _nextHeartbeatTime)
+            {
+                return;
+            }
+
+            _nextHeartbeatTime = Time.unscaledTime + Mathf.Max(0.1f, heartbeatIntervalSeconds);
+            SendHeartbeat();
+        }
+
+        private void TickDevicePose()
+        {
+            if (!IsConnected || !autoSendDevicePose || devicePoseTransform == null)
+            {
+                return;
+            }
+
+            float interval = 1.0f / Mathf.Max(1, devicePoseHz);
+            if (Time.unscaledTime < _nextPoseTime)
+            {
+                return;
+            }
+
+            _nextPoseTime = Time.unscaledTime + interval;
+            SendDevicePose(devicePoseTransform, devicePoseCoordFrom, devicePoseCoordTo, trackingState);
+        }
+
+        private void TickAutoStartStream()
+        {
+            if (!IsConnected || !_pendingAutoStartStream || Time.unscaledTime < _nextAutoStartStreamTime)
+            {
+                return;
+            }
+
+            _pendingAutoStartStream = false;
+            StartStream();
+        }
+
+        private void MarkConnectedAndStartReceive(TcpClient client)
+        {
+            _client = client;
+            _stream = client.GetStream();
+            _running = true;
+            _recvThread = new Thread(ReceiveLoop)
+            {
+                IsBackground = true,
+                Name = "MRRegisterBridgeClient.Receive"
+            };
+            _recvThread.Start();
+            _lastConnectionError = string.Empty;
+
+            _nextHeartbeatTime = Time.unscaledTime + 0.1f;
+            _nextPoseTime = Time.unscaledTime + 0.1f;
+            if (autoRequestStartStreamAfterConnect)
+            {
+                _pendingAutoStartStream = true;
+                _nextAutoStartStreamTime = Time.unscaledTime + Mathf.Max(0.0f, startStreamDelaySeconds);
+            }
+        }
+
+        private void CloseStreamSafe()
+        {
+            try
+            {
+                _stream?.Close();
+            }
+            catch (Exception ex)
+            {
+                if (debugLog)
+                {
+                    Debug.LogWarning($"[MRBridge] Close stream failed: {ex.Message}");
+                }
+            }
+            _stream = null;
+        }
+
+        private void CloseClientSafe()
+        {
+            try
+            {
+                _client?.Close();
+            }
+            catch (Exception ex)
+            {
+                if (debugLog)
+                {
+                    Debug.LogWarning($"[MRBridge] Close client failed: {ex.Message}");
+                }
+            }
+            _client = null;
+        }
+
+        private void JoinReceiveThreadSafe()
+        {
+            try
+            {
+                if (_recvThread != null && _recvThread.IsAlive && Thread.CurrentThread != _recvThread)
+                {
+                    _recvThread.Join(150);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (debugLog)
+                {
+                    Debug.LogWarning($"[MRBridge] Join receive thread failed: {ex.Message}");
+                }
+            }
+            _recvThread = null;
+        }
+
+        private void ClearIncomingQueue()
+        {
+            lock (_queueLock)
+            {
+                _incomingQueue.Clear();
             }
         }
 
@@ -243,7 +331,7 @@ namespace MRRegisterBridge
 
             var msg = new Dictionary<string, object>
             {
-                ["type"] = "Command",
+                ["type"] = MessageTypeCommand,
                 ["timestamp_unix_ms"] = NowUnixMs(),
                 ["cmd_id"] = string.IsNullOrEmpty(cmdId) ? Guid.NewGuid().ToString("N") : cmdId,
                 ["cmd"] = cmd,
@@ -254,22 +342,22 @@ namespace MRRegisterBridge
 
         public void StartStream()
         {
-            SendCommand("start_stream", new Dictionary<string, object>());
+            SendCommand(CommandStartStream, new Dictionary<string, object>());
         }
 
         public void StopStream()
         {
-            SendCommand("stop_stream", new Dictionary<string, object>());
+            SendCommand(CommandStopStream, new Dictionary<string, object>());
         }
 
         public void PauseStream()
         {
-            SendCommand("pause", new Dictionary<string, object>());
+            SendCommand(CommandPause, new Dictionary<string, object>());
         }
 
         public void ResumeStream()
         {
-            SendCommand("resume", new Dictionary<string, object>());
+            SendCommand(CommandResume, new Dictionary<string, object>());
         }
 
         public void SendHeartbeat()
@@ -277,11 +365,11 @@ namespace MRRegisterBridge
             long nowMs = NowUnixMs();
             var msg = new Dictionary<string, object>
             {
-                ["type"] = "Heartbeat",
+                ["type"] = MessageTypeHeartbeat,
                 ["timestamp_unix_ms"] = nowMs,
                 ["client_unix_ms"] = nowMs,
                 ["session_id"] = _sessionId,
-                ["source"] = "Unity"
+                ["source"] = SourceUnity
             };
             SendJson(msg);
         }
@@ -305,7 +393,7 @@ namespace MRRegisterBridge
             }
             var msg = new Dictionary<string, object>
             {
-                ["type"] = "DevicePose",
+                ["type"] = MessageTypeDevicePose,
                 ["timestamp_unix_ms"] = nowMs,
                 ["capture_unix_ms"] = nowMs,
                 ["pose_seq"] = seq,
@@ -369,15 +457,7 @@ namespace MRRegisterBridge
                         {
                             continue;
                         }
-                        lock (_queueLock)
-                        {
-                            while (_incomingQueue.Count >= Math.Max(32, maxIncomingQueue))
-                            {
-                                _incomingQueue.Dequeue();
-                                _droppedIncomingCount++;
-                            }
-                            _incomingQueue.Enqueue(line);
-                        }
+                        EnqueueIncomingMessage(line);
                     }
                 }
             }
@@ -395,6 +475,19 @@ namespace MRRegisterBridge
             // ReceiveLoop runs on a background thread. Do not touch UnityEngine.Time here.
             // Set to 0 so Update() on main thread can reconnect immediately.
             _nextReconnectTime = 0f;
+        }
+
+        private void EnqueueIncomingMessage(string line)
+        {
+            lock (_queueLock)
+            {
+                while (_incomingQueue.Count >= _incomingQueueCapacity)
+                {
+                    _incomingQueue.Dequeue();
+                    _droppedIncomingCount++;
+                }
+                _incomingQueue.Enqueue(line);
+            }
         }
 
         private void DrainIncomingQueue()
@@ -465,37 +558,42 @@ namespace MRRegisterBridge
                 return;
             }
 
-            switch (type.ToLowerInvariant())
+            if (string.Equals(type, MessageTypeTransformFrame, StringComparison.OrdinalIgnoreCase))
             {
-                case "transformframe":
-                    if (TryParseTransformFrame(root, out var frame))
-                    {
-                        LastTransformFrame = frame;
-                        TransformFrameReceived?.Invoke(frame);
-                    }
-                    break;
-                case "systemstate":
-                    if (TryParseSystemState(root, out var state))
-                    {
-                        LastSystemState = state;
-                        SystemStateReceived?.Invoke(state);
-                    }
-                    break;
-                case "ack":
-                    if (TryParseAck(root, out var ack))
-                    {
-                        AckReceived?.Invoke(ack);
-                    }
-                    break;
-                case "heartbeat":
-                    if (TryParseHeartbeat(root, out var hb))
-                    {
-                        long nowMs = NowUnixMs();
-                        _estimatedServerClockOffsetMs = hb.timestampUnixMs - nowMs;
-                        _estimatedOneWayLatencyMs = Mathf.Abs(_estimatedServerClockOffsetMs);
-                        HeartbeatReceived?.Invoke(hb);
-                    }
-                    break;
+                if (TryParseTransformFrame(root, out var frame))
+                {
+                    LastTransformFrame = frame;
+                    TransformFrameReceived?.Invoke(frame);
+                }
+                return;
+            }
+
+            if (string.Equals(type, MessageTypeSystemState, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseSystemState(root, out var state))
+                {
+                    LastSystemState = state;
+                    SystemStateReceived?.Invoke(state);
+                }
+                return;
+            }
+
+            if (string.Equals(type, MessageTypeAck, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseAck(root, out var ack))
+                {
+                    AckReceived?.Invoke(ack);
+                }
+                return;
+            }
+
+            if (string.Equals(type, MessageTypeHeartbeat, StringComparison.OrdinalIgnoreCase) &&
+                TryParseHeartbeat(root, out var hb))
+            {
+                long nowMs = NowUnixMs();
+                _estimatedServerClockOffsetMs = hb.timestampUnixMs - nowMs;
+                _estimatedOneWayLatencyMs = Mathf.Abs(_estimatedServerClockOffsetMs);
+                HeartbeatReceived?.Invoke(hb);
             }
         }
 
@@ -503,7 +601,7 @@ namespace MRRegisterBridge
         {
             frame = new TransformFrameMessage
             {
-                type = "TransformFrame",
+                type = MessageTypeTransformFrame,
                 timestampUnixMs = ReadLong(root, "timestamp_unix_ms"),
                 frameId = (int)ReadLong(root, "frame_id"),
                 coordFrom = ReadString(root, "coord_from"),
@@ -527,7 +625,7 @@ namespace MRRegisterBridge
         {
             state = new SystemStateMessage
             {
-                type = "SystemState",
+                type = MessageTypeSystemState,
                 timestampUnixMs = ReadLong(root, "timestamp_unix_ms"),
                 state = ReadString(root, "state"),
                 streamingEnabled = ReadBool(root, "streaming_enabled"),
@@ -545,7 +643,7 @@ namespace MRRegisterBridge
         {
             ack = new AckMessage
             {
-                type = "Ack",
+                type = MessageTypeAck,
                 timestampUnixMs = ReadLong(root, "timestamp_unix_ms"),
                 cmdId = ReadString(root, "cmd_id"),
                 accepted = ReadBool(root, "accepted"),
@@ -558,7 +656,7 @@ namespace MRRegisterBridge
         {
             heartbeat = new HeartbeatMessage
             {
-                type = "Heartbeat",
+                type = MessageTypeHeartbeat,
                 timestampUnixMs = ReadLong(root, "timestamp_unix_ms"),
                 source = ReadString(root, "source"),
                 sessionId = ReadString(root, "session_id"),

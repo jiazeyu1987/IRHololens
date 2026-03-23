@@ -120,11 +120,23 @@ class WorkflowActions:
     def workflow_run_step14(self, token):
         step_no = 14
         app = self.app
-        app.latest_icp_ok = None
-        app.latest_icp_message = "not_ready"
-        app.run_icp_refine()
-        deadline = time.time() + 90.0
-        app.root.after(1500, lambda: self.workflow_poll_step14(token, deadline))
+        app.step14_status = "running"
+        app.step14_message = "not_ready"
+        app.step14_group_ok = False
+        app.step14_ball_count = 0
+        app.step14_motion_tick = 0
+        app.send_control_command(
+            "step14_spawn_mock_reflective_group",
+            success_callback=app.on_step14_spawn_mock_reflective_group_success,
+            extra_payload={
+                "reflective_group_ball_radius_mm": 3.0,
+                "reflective_group_edge_mm": 25.0,
+                "reflective_group_move_radius_mm": 40.0,
+                "reflective_group_update_interval_sec": 0.2,
+            },
+        )
+        deadline = time.time() + 45.0
+        app.root.after(1200, lambda: self.workflow_poll_step14(token, deadline))
 
     def workflow_poll_step14(self, token, deadline):
         step_no = 14
@@ -132,25 +144,51 @@ class WorkflowActions:
         if not app.workflow_is_action_active(step_no, token):
             return
 
-        if app.latest_icp_ok is True:
-            app.workflow_finish_action(step_no, "步骤14完成：ICP精配准成功。")
+        if (
+            str(app.step14_status or "").strip().lower() == "done"
+            and bool(app.step14_group_ok)
+            and int(app.step14_ball_count or 0) >= 4
+            and int(app.step14_motion_tick or 0) >= 1
+        ):
+            app.workflow_finish_action(
+                step_no,
+                f"步骤14完成：反光球组已运行（balls={int(app.step14_ball_count)}, tick={int(app.step14_motion_tick)}）。",
+            )
             return
 
-        if app.latest_icp_ok is False and app.latest_icp_message not in ("not_ready", "", "unknown"):
-            app.workflow_fail_action(step_no, f"ICP失败: {app.latest_icp_message}")
+        if str(app.step14_status or "").strip().lower() == "failed":
+            msg = str(app.step14_message or "unknown")
+            app.workflow_fail_action(step_no, f"步骤14失败: {msg}")
             return
 
         if time.time() >= deadline:
-            app.workflow_fail_action(step_no, "等待ICP结果超时，请检查表面点集或Mock模式。")
+            app.workflow_fail_action(
+                step_no,
+                (
+                    "等待步骤14运行态超时："
+                    f"status={app.step14_status}, group_ok={app.step14_group_ok}, "
+                    f"balls={app.step14_ball_count}, tick={app.step14_motion_tick}, msg={app.step14_message}"
+                ),
+            )
             return
 
-        app.request_icp_quality()
-        app.root.after(1200, lambda: self.workflow_poll_step14(token, deadline))
+        app.request_health_snapshot()
+        app.root.after(1000, lambda: self.workflow_poll_step14(token, deadline))
 
     def workflow_run_step15(self, token):
         step_no = 15
         app = self.app
-        app.bind_head_reference()
+        app.send_control_command(
+            "bind_head_reference",
+            success_callback=app.on_bind_head_reference_success,
+            extra_payload={
+                "head_tool_id": "mock_reflective_group",
+                "include_mark": True,
+                "include_skin": True,
+                "include_brain": True,
+                "include_mask": True,
+            },
+        )
         deadline = time.time() + 30.0
         app.root.after(1200, lambda: self.workflow_poll_step15(token, deadline))
 
@@ -174,7 +212,17 @@ class WorkflowActions:
     def workflow_run_step16(self, token):
         step_no = 16
         app = self.app
-        app.start_head_tracking()
+        app.send_control_command(
+            "start_head_tracking",
+            success_callback=app.on_start_head_tracking_success,
+            extra_payload={
+                "head_tool_id": "mock_reflective_group",
+                "include_mark": True,
+                "include_skin": True,
+                "include_brain": True,
+                "include_mask": True,
+            },
+        )
         deadline = time.time() + 30.0
         app.root.after(1200, lambda: self.workflow_poll_step16(token, deadline))
 

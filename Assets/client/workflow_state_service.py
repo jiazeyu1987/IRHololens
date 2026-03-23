@@ -36,6 +36,13 @@ class WorkflowStateService:
         app.workflow_selected_step_no = 1
         app.latest_register_ok = None
         app.latest_register_message = "not_ready"
+        app.step14_status = "idle"
+        app.step14_message = "not_ready"
+        app.step14_group_ok = False
+        app.step14_ball_count = 0
+        app.step14_motion_tick = 0
+        app.head_reference_bound = False
+        app.head_tracking_enabled = False
         self.refresh_workflow_runtime_summary()
         self.workflow_refresh_step_tree()
         self.workflow_update_detail_panel()
@@ -322,10 +329,14 @@ class WorkflowStateService:
         control_connected = app.control_client.is_connected()
         required = app.required_points if app.required_points > 0 else "?"
         reg_text = app.register_quality_var.get().replace("配准质量: ", "")
+        step14_text = (
+            f"{str(app.step14_status or 'idle')}/balls={int(app.step14_ball_count or 0)}/tick={int(app.step14_motion_tick or 0)}"
+        )
         app.workflow_runtime_var.set(
             f"运行态: 控制端={'已连接' if control_connected else '未连接'} | "
             f"{app.mock_mode_var.get()} | 点数={app.marker_count}/{required} | "
-            f"配准={reg_text} | 头动={'ON' if app.head_tracking_enabled else ('BOUND' if app.head_reference_bound else 'OFF')}"
+            f"配准={reg_text} | 反光组={step14_text} | "
+            f"头动={'ON' if app.head_tracking_enabled else ('BOUND' if app.head_reference_bound else 'OFF')}"
         )
 
     def schedule_workflow_runtime_refresh(self):

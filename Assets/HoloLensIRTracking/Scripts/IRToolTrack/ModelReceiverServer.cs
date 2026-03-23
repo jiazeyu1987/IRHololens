@@ -46,6 +46,10 @@ public class HololensCommand
     public string target_name { get; set; }
     public float position_threshold_mm { get; set; }
     public float angle_threshold_deg { get; set; }
+    public float reflective_group_ball_radius_mm { get; set; }
+    public float reflective_group_edge_mm { get; set; }
+    public float reflective_group_move_radius_mm { get; set; }
+    public float reflective_group_update_interval_sec { get; set; }
 }
 
 public class ModelVisualState
@@ -155,6 +159,7 @@ public class RuntimeState
 
 public class ModelReceiverServer : MonoBehaviour
 {
+    private const string MockReflectiveGroupToolId = "mock_reflective_group";
     private const string ControlApiVersion = "Control API v2";
     private const float ProbeStepMeters = 0.001f;
     private const int MainThreadWarnDepth = 100;
@@ -293,6 +298,32 @@ public class ModelReceiverServer : MonoBehaviour
     private List<float[]> step12TransformMatrix4x4Cache = new();
     private List<float[]> step12CurrentMarkPointsMCache = new();
     private long step12UpdatedServerMs = 0;
+    private readonly object step14ReflectiveGroupLock = new();
+    private string step14StatusCache = "idle";
+    private string step14MessageCache = string.Empty;
+    private string step14CmdIdCache = string.Empty;
+    private bool step14GroupOkCache = false;
+    private int step14BallCountCache = 0;
+    private int step14MotionTickCache = 0;
+    private long step14UpdatedServerMs = 0;
+    private GameObject mockReflectiveGroupRoot = null;
+    private readonly List<GameObject> mockReflectiveBalls = new();
+    private readonly List<Vector3> mockReflectiveLocalOffsets = new();
+    private Vector3 mockReflectiveAnchorCenter = Vector3.zero;
+    private bool mockReflectiveGroupActive = false;
+    private float mockReflectiveBallRadiusM = 0.003f;
+    private float mockReflectiveEdgeLengthM = 0.025f;
+    private float mockReflectiveMoveRadiusM = 0.04f;
+    private float mockReflectiveMoveIntervalSec = 0.2f;
+    private float mockReflectiveSpawnMarginM = 0.05f;
+    private float mockReflectiveNextMoveSec = 0f;
+    private int mockReflectiveMotionTick = 0;
+    private Vector3 mockReflectiveCurrentOffset = Vector3.zero;
+    private Vector3 mockReflectiveTargetOffset = Vector3.zero;
+    private float mockReflectiveDriftLerpSpeed = 7.0f;
+    private float mockReflectivePulseAmplitudeM = 0.004f;
+    private float mockReflectivePulseHz = 0.9f;
+    private float mockReflectiveSpawnRealtimeSec = 0f;
     private ControlCommandRouter controlRouter;
     private ModelStateStore modelStore;
     private RuntimeStatePersistence runtimeStatePersistence;
@@ -353,6 +384,7 @@ public class ModelReceiverServer : MonoBehaviour
     void Update()
     {
         UpdateMockProbeStateRuntime();
+        UpdateMockReflectiveGroupRuntime();
         UpdateHeadTrackingRuntime();
     }
 
@@ -876,6 +908,7 @@ public class ModelReceiverServer : MonoBehaviour
         router.Register("get_tms_state", (command, actionId) => GetTmsStateResponse());
         router.Register("set_mock_mode", (command, actionId) => RunOnMainThreadSync(() => SetMockModeResponse(command)));
         router.Register("run_mock_flow", (command, actionId) => RunOnMainThreadSync(() => RunMockFlowResponse(command)));
+        router.Register("step14_spawn_mock_reflective_group", (command, actionId) => RunOnMainThreadSync(() => Step14SpawnMockReflectiveGroupResponse(command)));
         router.Register("close", (command, actionId) => QueueApplicationQuitResponse(command.type));
         router.Register("quit", (command, actionId) => QueueApplicationQuitResponse(command.type));
         return router;
@@ -1375,8 +1408,43 @@ public class ModelReceiverServer : MonoBehaviour
         return (command.model_name ?? string.Empty).Trim();
     }
 
+    bool IsMockReflectiveGroupHeadToolId(string toolId)
+    {
+        return string.Equals(
+            (toolId ?? string.Empty).Trim(),
+            MockReflectiveGroupToolId,
+            StringComparison.OrdinalIgnoreCase
+        );
+    }
+
+    bool TryGetMockReflectiveGroupPose(out Vector3 position, out Quaternion rotation, out bool groupOk)
+    {
+        position = Vector3.zero;
+        rotation = Quaternion.identity;
+        groupOk = false;
+        if (mockReflectiveGroupRoot == null || mockReflectiveGroupRoot.transform == null)
+        {
+            return false;
+        }
+
+        position = mockReflectiveGroupRoot.transform.position;
+        rotation = mockReflectiveGroupRoot.transform.rotation;
+        if (!IsFinite(position) || !IsFinite(rotation))
+        {
+            return false;
+        }
+
+        groupOk = mockReflectiveGroupActive && mockReflectiveBalls.Count == 4;
+        return true;
+    }
+
     IRToolTrack.IRToolController FindHeadToolController(string preferred)
     {
+        if (IsMockReflectiveGroupHeadToolId(preferred))
+        {
+            return null;
+        }
+
         var tools = FindObjectsOfType<IRToolTrack.IRToolController>();
         if (tools == null || tools.Length == 0)
         {
@@ -1531,8 +1599,29 @@ public class ModelReceiverServer : MonoBehaviour
     Dictionary<string, object> BindHeadReferenceResponse(HololensCommand command)
     {
         string preferred = ResolveHeadToolPreference(command);
-        var controller = FindHeadToolController(preferred);
-        if (controller == null && !mockModeEnabled)
+        bool useReflectiveGroupTool = IsMockReflectiveGroupHeadToolId(preferred);
+        var controller = useReflectiveGroupTool ? null : FindHeadToolController(preferred);
+        bool reflectiveFound = false;
+        bool reflectiveGroupOk = false;
+        Vector3 reflectivePos = Vector3.zero;
+        Quaternion reflectiveRot = Quaternion.identity;
+
+        if (useReflectiveGroupTool)
+        {
+            reflectiveFound = TryGetMockReflectiveGroupPose(out reflectivePos, out reflectiveRot, out reflectiveGroupOk);
+            if (!reflectiveFound)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["type"] = "bind_head_reference_ack",
+                    ["status"] = "failed",
+                    ["error"] = "mock_reflective_group_not_ready",
+                    ["preferred"] = preferred
+                };
+            }
+        }
+        else if (controller == null && !mockModeEnabled)
         {
             return new Dictionary<string, object>
             {
@@ -1557,7 +1646,14 @@ public class ModelReceiverServer : MonoBehaviour
             };
         }
 
-        if (controller != null)
+        if (useReflectiveGroupTool && reflectiveFound)
+        {
+            headToolIdentifier = MockReflectiveGroupToolId;
+            headToolObjectName = MockReflectiveGroupToolId;
+            headReferencePosition = reflectivePos;
+            headReferenceRotation = reflectiveRot;
+        }
+        else if (controller != null)
         {
             headToolIdentifier = !string.IsNullOrWhiteSpace(controller.identifier) ? controller.identifier : controller.gameObject.name;
             headToolObjectName = controller.gameObject != null ? controller.gameObject.name : string.Empty;
@@ -1579,9 +1675,19 @@ public class ModelReceiverServer : MonoBehaviour
         headReferenceServerMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         headTrackingLastAppliedServerMs = headReferenceServerMs;
 
-        bool tracking = controller != null && controller.isTracking;
-        bool stableTracking = controller != null && controller.StableTracking;
-        if (mockModeEnabled && controller == null)
+        bool tracking = false;
+        bool stableTracking = false;
+        if (useReflectiveGroupTool)
+        {
+            tracking = reflectiveGroupOk;
+            stableTracking = reflectiveGroupOk;
+        }
+        else if (controller != null)
+        {
+            tracking = controller.isTracking;
+            stableTracking = controller.StableTracking;
+        }
+        else if (mockModeEnabled)
         {
             tracking = true;
             stableTracking = true;
@@ -1661,6 +1767,76 @@ public class ModelReceiverServer : MonoBehaviour
         };
     }
 
+    public Dictionary<string, object> ExecuteBindHeadReferenceForBridge(
+        string cmdId,
+        string headToolId,
+        bool includeMark,
+        bool includeSkin,
+        bool includeBrain,
+        bool includeMask)
+    {
+        var command = new HololensCommand
+        {
+            action_id = cmdId ?? string.Empty,
+            head_tool_id = headToolId ?? string.Empty,
+            include_mark = includeMark,
+            include_skin = includeSkin,
+            include_brain = includeBrain,
+            include_mask = includeMask,
+        };
+        return BindHeadReferenceResponse(command);
+    }
+
+    public Dictionary<string, object> ExecuteStartHeadTrackingForBridge(
+        string cmdId,
+        string headToolId,
+        bool includeMark,
+        bool includeSkin,
+        bool includeBrain,
+        bool includeMask)
+    {
+        var command = new HololensCommand
+        {
+            action_id = cmdId ?? string.Empty,
+            head_tool_id = headToolId ?? string.Empty,
+            include_mark = includeMark,
+            include_skin = includeSkin,
+            include_brain = includeBrain,
+            include_mask = includeMask,
+        };
+        return StartHeadTrackingResponse(command);
+    }
+
+    public Dictionary<string, object> ExecuteGetHeadTrackingStateForBridge()
+    {
+        return GetHeadTrackingStateResponse();
+    }
+
+    public Dictionary<string, object> ExecuteStopHeadTrackingForBridge(string cmdId, string headToolId)
+    {
+        if (!string.IsNullOrWhiteSpace(headToolId))
+        {
+            headToolIdentifier = headToolId.Trim();
+            if (IsMockReflectiveGroupHeadToolId(headToolIdentifier))
+            {
+                headToolObjectName = MockReflectiveGroupToolId;
+            }
+        }
+        var response = StopHeadTrackingResponse();
+        if (response != null)
+        {
+            response["cmd_id"] = cmdId ?? string.Empty;
+        }
+        return response ?? new Dictionary<string, object>
+        {
+            ["ok"] = false,
+            ["type"] = "stop_head_tracking_ack",
+            ["status"] = "failed",
+            ["error"] = "stop_head_tracking_response_null",
+            ["cmd_id"] = cmdId ?? string.Empty
+        };
+    }
+
     Dictionary<string, object> StopHeadTrackingResponse()
     {
         headTrackingEnabled = false;
@@ -1678,10 +1854,20 @@ public class ModelReceiverServer : MonoBehaviour
 
     Dictionary<string, object> GetHeadTrackingStateResponse()
     {
-        var controller = FindHeadToolController(headToolIdentifier);
-        bool mockTracking = mockModeEnabled && headTrackingEnabled && headReferenceBound;
-        bool headToolTracking = mockTracking || (controller != null && controller.isTracking);
-        bool headToolStableTracking = mockTracking || (controller != null && controller.StableTracking);
+        bool useReflectiveGroupTool =
+            IsMockReflectiveGroupHeadToolId(headToolIdentifier) ||
+            IsMockReflectiveGroupHeadToolId(headToolObjectName);
+        bool reflectiveFound = false;
+        bool reflectiveGroupOk = false;
+        if (useReflectiveGroupTool)
+        {
+            reflectiveFound = TryGetMockReflectiveGroupPose(out _, out _, out reflectiveGroupOk);
+        }
+
+        var controller = useReflectiveGroupTool ? null : FindHeadToolController(headToolIdentifier);
+        bool mockTracking = !useReflectiveGroupTool && mockModeEnabled && headTrackingEnabled && headReferenceBound;
+        bool headToolTracking = reflectiveGroupOk || mockTracking || (controller != null && controller.isTracking);
+        bool headToolStableTracking = reflectiveGroupOk || mockTracking || (controller != null && controller.StableTracking);
         int aliveChildren = 0;
         if (headTrackedChildren != null)
         {
@@ -1702,7 +1888,7 @@ public class ModelReceiverServer : MonoBehaviour
             ["head_tracking_enabled"] = headTrackingEnabled,
             ["head_tool_identifier"] = headToolIdentifier,
             ["head_tool_object"] = headToolObjectName,
-            ["head_tool_found"] = controller != null || mockTracking,
+            ["head_tool_found"] = reflectiveFound || controller != null || mockTracking,
             ["head_tool_tracking"] = headToolTracking,
             ["head_tool_stable_tracking"] = headToolStableTracking,
             ["tracked_models"] = headTrackedModelNames,
@@ -1726,11 +1912,23 @@ public class ModelReceiverServer : MonoBehaviour
             return;
         }
 
-        var controller = FindHeadToolController(headToolIdentifier);
+        bool useReflectiveGroupTool =
+            IsMockReflectiveGroupHeadToolId(headToolIdentifier) ||
+            IsMockReflectiveGroupHeadToolId(headToolObjectName);
+        var controller = useReflectiveGroupTool ? null : FindHeadToolController(headToolIdentifier);
         bool useMockPose = false;
+        bool useReflectivePose = false;
         Vector3 currentHeadPos;
         Quaternion currentHeadRot;
-        if (controller != null && controller.StableTracking)
+        if (useReflectiveGroupTool)
+        {
+            if (!TryGetMockReflectiveGroupPose(out currentHeadPos, out currentHeadRot, out bool reflectiveGroupOk) || !reflectiveGroupOk)
+            {
+                return;
+            }
+            useReflectivePose = true;
+        }
+        else if (controller != null && controller.StableTracking)
         {
             currentHeadPos = controller.transform.position;
             currentHeadRot = controller.transform.rotation;
@@ -1789,6 +1987,11 @@ public class ModelReceiverServer : MonoBehaviour
             if (useMockPose)
             {
                 headToolIdentifier = string.IsNullOrWhiteSpace(headToolIdentifier) ? "mock_head_tool" : headToolIdentifier;
+            }
+            else if (useReflectivePose)
+            {
+                headToolIdentifier = MockReflectiveGroupToolId;
+                headToolObjectName = MockReflectiveGroupToolId;
             }
         }
     }
@@ -1948,6 +2151,360 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
         Debug.Log($"🧪 mock mode set: enabled={mockModeEnabled}, seed_points={seedPoints}");
+    }
+
+    Dictionary<string, object> Step14SpawnMockReflectiveGroupResponse(HololensCommand command)
+    {
+        bool ok = StartOrRebuildMockReflectiveGroup(command, out string message);
+        var response = new Dictionary<string, object>
+        {
+            ["ok"] = ok,
+            ["type"] = "step14_spawn_mock_reflective_group_ack",
+            ["status"] = ok ? "done" : "failed",
+            ["message"] = message ?? string.Empty,
+        };
+        if (!ok)
+        {
+            response["error"] = message ?? "step14_spawn_failed";
+        }
+        MergeStep14ReflectiveGroupState(response);
+        return response;
+    }
+
+    public bool ExecuteStep14SpawnMockReflectiveGroupForBridge(
+        string cmdId,
+        float ballRadiusMm,
+        float edgeMm,
+        float moveRadiusMm,
+        float updateIntervalSec,
+        out string message)
+    {
+        var command = new HololensCommand
+        {
+            action_id = cmdId ?? string.Empty,
+            reflective_group_ball_radius_mm = ballRadiusMm,
+            reflective_group_edge_mm = edgeMm,
+            reflective_group_move_radius_mm = moveRadiusMm,
+            reflective_group_update_interval_sec = updateIntervalSec,
+        };
+        return StartOrRebuildMockReflectiveGroup(command, out message);
+    }
+
+    bool StartOrRebuildMockReflectiveGroup(HololensCommand command, out string message)
+    {
+        message = "ok";
+        try
+        {
+            if (!gameObject.activeSelf)
+            {
+                gameObject.SetActive(true);
+            }
+            if (!enabled)
+            {
+                enabled = true;
+            }
+
+            if (!TryComputeMockReflectiveAnchorFromSkin(out Vector3 anchorCenter, out string anchorErr))
+            {
+                message = string.IsNullOrWhiteSpace(anchorErr) ? "skin_anchor_unavailable" : anchorErr;
+                SetStep14ReflectiveGroupState("failed", message, command != null ? command.action_id : string.Empty, false, 0, 0);
+                return false;
+            }
+
+            ClearMockReflectiveGroupObjects();
+
+            float configuredBallRadiusMm = command != null && command.reflective_group_ball_radius_mm > 0f
+                ? command.reflective_group_ball_radius_mm
+                : 3f;
+            float configuredEdgeMm = command != null && command.reflective_group_edge_mm > 0f
+                ? command.reflective_group_edge_mm
+                : 25f;
+            float configuredMoveRadiusMm = command != null && command.reflective_group_move_radius_mm > 0f
+                ? command.reflective_group_move_radius_mm
+                : 40f;
+            float configuredIntervalSec = command != null && command.reflective_group_update_interval_sec > 0f
+                ? command.reflective_group_update_interval_sec
+                : 0.2f;
+
+            mockReflectiveBallRadiusM = Mathf.Clamp(configuredBallRadiusMm * 0.001f, 0.001f, 0.02f);
+            mockReflectiveEdgeLengthM = Mathf.Clamp(configuredEdgeMm * 0.001f, 0.005f, 0.12f);
+            mockReflectiveMoveRadiusM = Mathf.Clamp(configuredMoveRadiusMm * 0.001f, 0.001f, 0.08f);
+            mockReflectiveMoveIntervalSec = Mathf.Clamp(configuredIntervalSec, 0.1f, 5f);
+            mockReflectivePulseAmplitudeM = Mathf.Clamp(mockReflectiveMoveRadiusM * 0.25f, 0.002f, 0.008f);
+            mockReflectiveAnchorCenter = anchorCenter;
+
+            var localOffsets = BuildReflectiveGroupTetrahedronOffsets(mockReflectiveEdgeLengthM);
+            if (localOffsets == null || localOffsets.Count != 4)
+            {
+                message = "step14_offsets_invalid";
+                SetStep14ReflectiveGroupState("failed", message, command != null ? command.action_id : string.Empty, false, 0, 0);
+                return false;
+            }
+
+            mockReflectiveGroupRoot = new GameObject(MockReflectiveGroupToolId);
+            mockReflectiveGroupRoot.transform.SetPositionAndRotation(mockReflectiveAnchorCenter, Quaternion.identity);
+            mockReflectiveBalls.Clear();
+            mockReflectiveLocalOffsets.Clear();
+            float diameter = mockReflectiveBallRadiusM * 2f;
+
+            for (int i = 0; i < localOffsets.Count; i++)
+            {
+                GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                sphere.name = $"{MockReflectiveGroupToolId}_ball_{i + 1}";
+                sphere.transform.SetParent(mockReflectiveGroupRoot.transform, false);
+                sphere.transform.localPosition = localOffsets[i];
+                sphere.transform.localScale = Vector3.one * diameter;
+                var renderer = sphere.GetComponent<Renderer>();
+                if (renderer != null && renderer.material != null)
+                {
+                    renderer.material.color = new Color(0.96f, 0.96f, 0.96f, 1f);
+                }
+                var collider = sphere.GetComponent<Collider>();
+                if (collider != null)
+                {
+                    collider.enabled = false;
+                }
+                mockReflectiveBalls.Add(sphere);
+                mockReflectiveLocalOffsets.Add(localOffsets[i]);
+            }
+
+            mockReflectiveGroupActive = true;
+            mockReflectiveMotionTick = 0;
+            mockReflectiveCurrentOffset = Vector3.zero;
+            mockReflectiveTargetOffset = Vector3.zero;
+            mockReflectiveSpawnRealtimeSec = Time.realtimeSinceStartup;
+            mockReflectiveNextMoveSec = mockReflectiveSpawnRealtimeSec + mockReflectiveMoveIntervalSec;
+            // Execute one immediate rigid motion tick so Step14 can be acknowledged as done
+            // even if runtime snapshot polling is delayed.
+            ApplyMockReflectiveGroupRandomMotionTick(true);
+            SetStep14ReflectiveGroupState(
+                "done",
+                "step14_mock_reflective_group_running",
+                command != null ? command.action_id : string.Empty,
+                mockReflectiveBalls.Count == 4,
+                mockReflectiveBalls.Count,
+                mockReflectiveMotionTick
+            );
+            message = "step14_mock_reflective_group_running";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ClearMockReflectiveGroupObjects();
+            message = $"step14_spawn_exception:{ex.Message}";
+            SetStep14ReflectiveGroupState("failed", message, command != null ? command.action_id : string.Empty, false, 0, 0);
+            Debug.LogError($"❌ step14 spawn mock reflective group failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    void ApplyMockReflectiveGroupRandomMotionTick(bool forceImmediate = false)
+    {
+        if (!mockReflectiveGroupActive || mockReflectiveGroupRoot == null)
+        {
+            return;
+        }
+        Vector3 jitter = UnityEngine.Random.insideUnitSphere * Mathf.Max(0.001f, mockReflectiveMoveRadiusM);
+        mockReflectiveTargetOffset = jitter;
+        if (forceImmediate || mockReflectiveCurrentOffset.sqrMagnitude < 1e-10f)
+        {
+            mockReflectiveCurrentOffset = mockReflectiveTargetOffset;
+        }
+        Vector3 center = mockReflectiveAnchorCenter + mockReflectiveCurrentOffset;
+        if (!IsFinite(center))
+        {
+            return;
+        }
+        mockReflectiveGroupRoot.transform.SetPositionAndRotation(center, Quaternion.identity);
+        mockReflectiveMotionTick = Mathf.Max(0, mockReflectiveMotionTick) + 1;
+    }
+
+    void UpdateMockReflectiveGroupRuntime()
+    {
+        if (!mockReflectiveGroupActive || mockReflectiveGroupRoot == null)
+        {
+            return;
+        }
+        float nowSec = Time.realtimeSinceStartup;
+        if (nowSec >= mockReflectiveNextMoveSec)
+        {
+            mockReflectiveNextMoveSec = nowSec + Mathf.Max(0.1f, mockReflectiveMoveIntervalSec);
+            ApplyMockReflectiveGroupRandomMotionTick();
+
+            SetStep14ReflectiveGroupState(
+                "done",
+                "step14_mock_reflective_group_running",
+                step14CmdIdCache,
+                mockReflectiveBalls.Count == 4 && mockReflectiveGroupRoot != null,
+                mockReflectiveBalls.Count,
+                mockReflectiveMotionTick
+            );
+        }
+
+        float dt = Time.unscaledDeltaTime;
+        if (dt <= 0f)
+        {
+            dt = 1f / 60f;
+        }
+        float lerpT = 1f - Mathf.Exp(-Mathf.Max(0.1f, mockReflectiveDriftLerpSpeed) * dt);
+        mockReflectiveCurrentOffset = Vector3.Lerp(mockReflectiveCurrentOffset, mockReflectiveTargetOffset, lerpT);
+
+        float elapsedSec = Mathf.Max(0f, nowSec - mockReflectiveSpawnRealtimeSec);
+        float pulse = Mathf.Sin(elapsedSec * Mathf.PI * 2f * Mathf.Max(0.05f, mockReflectivePulseHz));
+        Vector3 pulseOffset = new Vector3(0f, pulse * mockReflectivePulseAmplitudeM, 0f);
+        Vector3 center = mockReflectiveAnchorCenter + mockReflectiveCurrentOffset + pulseOffset;
+        if (IsFinite(center))
+        {
+            mockReflectiveGroupRoot.transform.SetPositionAndRotation(center, Quaternion.identity);
+        }
+    }
+
+    bool TryComputeMockReflectiveAnchorFromSkin(out Vector3 anchorCenter, out string error)
+    {
+        anchorCenter = Vector3.zero;
+        error = string.Empty;
+        if (!EnsureModelStore().TryGet("skin", out GameObject skinObj) || skinObj == null)
+        {
+            error = "step14_skin_model_not_loaded";
+            return false;
+        }
+
+        var renderers = skinObj.GetComponentsInChildren<Renderer>(true);
+        if (renderers == null || renderers.Length <= 0)
+        {
+            error = "step14_skin_renderer_not_found";
+            return false;
+        }
+
+        Bounds bounds = renderers[0].bounds;
+        for (int i = 1; i < renderers.Length; i++)
+        {
+            var r = renderers[i];
+            if (r == null)
+            {
+                continue;
+            }
+            bounds.Encapsulate(r.bounds);
+        }
+
+        Vector3 side = skinObj.transform.right;
+        if (!IsFinite(side) || side.sqrMagnitude < 1e-8f)
+        {
+            side = Vector3.right;
+        }
+        side = side.normalized;
+        float sideOffset = Mathf.Max(0.03f, bounds.extents.x) + Mathf.Max(0.01f, mockReflectiveSpawnMarginM);
+        anchorCenter = bounds.center + side * sideOffset;
+        if (!IsFinite(anchorCenter))
+        {
+            error = "step14_anchor_invalid";
+            return false;
+        }
+        return true;
+    }
+
+    List<Vector3> BuildReflectiveGroupTetrahedronOffsets(float edgeLengthM)
+    {
+        float edge = Mathf.Max(0.001f, edgeLengthM);
+        var raw = new List<Vector3>
+        {
+            new Vector3(0f, 0f, 0f),
+            new Vector3(1f, 0f, 0f),
+            new Vector3(0.5f, Mathf.Sqrt(3f) * 0.5f, 0f),
+            new Vector3(0.5f, Mathf.Sqrt(3f) / 6f, Mathf.Sqrt(2f / 3f)),
+        };
+        Vector3 centroid = Vector3.zero;
+        for (int i = 0; i < raw.Count; i++)
+        {
+            raw[i] *= edge;
+            centroid += raw[i];
+        }
+        centroid /= Mathf.Max(1, raw.Count);
+        for (int i = 0; i < raw.Count; i++)
+        {
+            raw[i] -= centroid;
+        }
+        return raw;
+    }
+
+    void ClearMockReflectiveGroupObjects()
+    {
+        foreach (var ball in mockReflectiveBalls)
+        {
+            if (ball != null)
+            {
+                Destroy(ball);
+            }
+        }
+        mockReflectiveBalls.Clear();
+        mockReflectiveLocalOffsets.Clear();
+        if (mockReflectiveGroupRoot != null)
+        {
+            Destroy(mockReflectiveGroupRoot);
+            mockReflectiveGroupRoot = null;
+        }
+        mockReflectiveGroupActive = false;
+        mockReflectiveMotionTick = 0;
+        mockReflectiveCurrentOffset = Vector3.zero;
+        mockReflectiveTargetOffset = Vector3.zero;
+        mockReflectiveNextMoveSec = 0f;
+        mockReflectiveSpawnRealtimeSec = 0f;
+    }
+
+    void SetStep14ReflectiveGroupState(string status, string message, string cmdId, bool groupOk, int ballCount, int motionTick)
+    {
+        lock (step14ReflectiveGroupLock)
+        {
+            step14StatusCache = string.IsNullOrWhiteSpace(status) ? "idle" : status.Trim().ToLowerInvariant();
+            step14MessageCache = message ?? string.Empty;
+            step14CmdIdCache = cmdId ?? string.Empty;
+            step14GroupOkCache = groupOk;
+            step14BallCountCache = Mathf.Max(0, ballCount);
+            step14MotionTickCache = Mathf.Max(0, motionTick);
+            step14UpdatedServerMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    public Dictionary<string, object> GetStep14ReflectiveGroupStateSnapshot()
+    {
+        lock (step14ReflectiveGroupLock)
+        {
+            return new Dictionary<string, object>
+            {
+                ["step14_status"] = step14StatusCache,
+                ["step14_message"] = step14MessageCache,
+                ["step14_cmd_id"] = step14CmdIdCache,
+                ["step14_group_ok"] = step14GroupOkCache,
+                ["step14_ball_count"] = step14BallCountCache,
+                ["step14_motion_tick"] = step14MotionTickCache,
+                ["step14_updated_server_ms"] = step14UpdatedServerMs,
+            };
+        }
+    }
+
+    public void TickMockReflectiveGroupRuntimeForBridge()
+    {
+        UpdateMockReflectiveGroupRuntime();
+    }
+
+    public void ResetStep14ReflectiveGroupState(string reason = "")
+    {
+        ClearMockReflectiveGroupObjects();
+        string msg = string.IsNullOrWhiteSpace(reason) ? "step14_reset" : $"step14_reset:{reason}";
+        SetStep14ReflectiveGroupState("idle", msg, string.Empty, false, 0, 0);
+    }
+
+    void MergeStep14ReflectiveGroupState(Dictionary<string, object> target)
+    {
+        if (target == null)
+        {
+            return;
+        }
+        var step14 = GetStep14ReflectiveGroupStateSnapshot();
+        foreach (var kv in step14)
+        {
+            target[kv.Key] = kv.Value;
+        }
     }
 
     void SetStep11MockState(string status, int generatedCount, int expectedCount, string message, string cmdId = "")
@@ -3470,6 +4027,43 @@ public class ModelReceiverServer : MonoBehaviour
             });
         }
 
+        if (mockReflectiveGroupRoot != null)
+        {
+            foreach (var ball in mockReflectiveBalls)
+            {
+                if (ball == null)
+                {
+                    continue;
+                }
+                var renderer = ball.GetComponent<MeshRenderer>();
+                if (renderer == null || renderer.material == null)
+                {
+                    continue;
+                }
+                var c = renderer.material.color;
+                Vector3 p = ball.transform.position;
+                float radiusMm = Mathf.Abs(ball.transform.localScale.x) * 500.0f;
+                children.Add(new Dictionary<string, object>
+                {
+                    ["model_name"] = MockReflectiveGroupToolId,
+                    ["child_name"] = ball.name,
+                    ["name"] = $"{MockReflectiveGroupToolId}/{ball.name}",
+                    ["r"] = c.r,
+                    ["g"] = c.g,
+                    ["b"] = c.b,
+                    ["a"] = c.a,
+                    ["opacity_state"] = OpacityStateLabel(c.a),
+                    ["x_m"] = p.x,
+                    ["y_m"] = p.y,
+                    ["z_m"] = p.z,
+                    ["position_m"] = new float[] { p.x, p.y, p.z },
+                    ["radius_mm"] = radiusMm,
+                    ["is_reflective_ball"] = true,
+                    ["point_group"] = "mock_reflective_group",
+                });
+            }
+        }
+
         return new Dictionary<string, object>
         {
             ["ok"] = true,
@@ -3708,7 +4302,7 @@ public class ModelReceiverServer : MonoBehaviour
             "icp_refine","get_icp_quality","tms_treat","get_tms_state",
             "bind_head_reference","bind_headband_reference","start_head_tracking","stop_head_tracking","get_head_tracking_state",
             "move_probe_up","move_probe_down","move_probe_left","move_probe_right",
-            "get_probe_state","reset_probe_offset","set_mock_mode","run_mock_flow","save_runtime_state","load_runtime_state",
+            "get_probe_state","reset_probe_offset","set_mock_mode","run_mock_flow","step14_spawn_mock_reflective_group","save_runtime_state","load_runtime_state",
             "get_action_status","get_capabilities","get_error_codes","get_health","set_log_enabled","close","quit"
         };
         return new Dictionary<string, object>
@@ -3748,7 +4342,7 @@ public class ModelReceiverServer : MonoBehaviour
             }
         }
 
-        return new Dictionary<string, object>
+        var health = new Dictionary<string, object>
         {
             ["ok"] = true,
             ["type"] = "get_health_ack",
@@ -3770,6 +4364,8 @@ public class ModelReceiverServer : MonoBehaviour
             ["head_tracking_last_applied_server_ms"] = headTrackingLastAppliedServerMs,
             ["mock_mode_enabled"] = mockModeEnabled,
         };
+        MergeStep14ReflectiveGroupState(health);
+        return health;
     }
 
     Dictionary<string, object> SetLogEnabledResponse(bool enabled)
@@ -6157,6 +6753,7 @@ public class ModelReceiverServer : MonoBehaviour
 
         SetStep11MockState("idle", 0, 4, "assets_reloaded");
         ResetStep12RegisterState("assets_reloaded");
+        ResetStep14ReflectiveGroupState("assets_reloaded");
 
         try
         {

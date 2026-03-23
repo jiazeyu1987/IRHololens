@@ -60,6 +60,11 @@ class HoloLensModelSender:
         self.latest_register_message = "not_ready"
         self.latest_icp_ok = None
         self.latest_icp_message = "not_ready"
+        self.step14_status = "idle"
+        self.step14_message = "not_ready"
+        self.step14_group_ok = False
+        self.step14_ball_count = 0
+        self.step14_motion_tick = 0
         self.latest_tms_ready = None
         self.latest_tms_triggered = None
         self.latest_tms_message = "not_ready"
@@ -132,6 +137,7 @@ class HoloLensModelSender:
             "on_get_register_quality_success",
             "on_icp_refine_success",
             "on_get_icp_quality_success",
+            "on_step14_spawn_mock_reflective_group_success",
             "_render_tms_state",
             "on_tms_treat_success",
             "on_get_tms_state_success",

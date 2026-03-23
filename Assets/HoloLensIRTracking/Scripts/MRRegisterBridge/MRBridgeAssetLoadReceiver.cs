@@ -21,6 +21,7 @@ namespace MRRegisterBridge
         private bool _subscribed;
         private Coroutine _snapshotCoroutine;
         private Coroutine _step11ProgressCoroutine;
+        private Coroutine _step14ProgressCoroutine;
 
         private const string CmdLoadExportAssets = "load_export_assets";
         private const string CmdRequestModelsSnapshot = "request_models_snapshot";
@@ -30,6 +31,11 @@ namespace MRRegisterBridge
         private const string CmdStep11GenerateMockWorldPoints = "step11_generate_mock_world_points";
         private const string CmdStep12Register = "step12_register";
         private const string CmdStep12IcpRefine = "step12_icp_refine";
+        private const string CmdStep14SpawnMockReflectiveGroup = "step14_spawn_mock_reflective_group";
+        private const string CmdBindHeadReference = "bind_head_reference";
+        private const string CmdStartHeadTracking = "start_head_tracking";
+        private const string CmdStopHeadTracking = "stop_head_tracking";
+        private const string CmdGetHeadTrackingState = "get_head_tracking_state";
 
         private static readonly string[] InterestedCommands =
         {
@@ -41,6 +47,11 @@ namespace MRRegisterBridge
             CmdStep11GenerateMockWorldPoints,
             CmdStep12Register,
             CmdStep12IcpRefine,
+            CmdStep14SpawnMockReflectiveGroup,
+            CmdBindHeadReference,
+            CmdStartHeadTracking,
+            CmdStopHeadTracking,
+            CmdGetHeadTrackingState,
         };
 
         private static readonly HashSet<string> SupportedCommands =
@@ -91,6 +102,11 @@ namespace MRRegisterBridge
             {
                 StopCoroutine(_step11ProgressCoroutine);
                 _step11ProgressCoroutine = null;
+            }
+            if (_step14ProgressCoroutine != null)
+            {
+                StopCoroutine(_step14ProgressCoroutine);
+                _step14ProgressCoroutine = null;
             }
         }
 
@@ -172,6 +188,21 @@ namespace MRRegisterBridge
                     return;
                 case CmdStep12IcpRefine:
                     HandleStep12IcpRefine(root);
+                    return;
+                case CmdStep14SpawnMockReflectiveGroup:
+                    HandleStep14SpawnMockReflectiveGroup(root);
+                    return;
+                case CmdBindHeadReference:
+                    HandleBindHeadReference(root);
+                    return;
+                case CmdStartHeadTracking:
+                    HandleStartHeadTracking(root);
+                    return;
+                case CmdStopHeadTracking:
+                    HandleStopHeadTracking(root);
+                    return;
+                case CmdGetHeadTrackingState:
+                    HandleGetHeadTrackingState(root);
                     return;
                 case CmdLoadExportAssets:
                     HandleLoadExportAssets(root);
@@ -293,6 +324,7 @@ namespace MRRegisterBridge
                 var extra = new Dictionary<string, object>();
                 MergeDictionary(extra, modelReceiverServer.GetStep11MockStateSnapshot());
                 MergeDictionary(extra, modelReceiverServer.GetStep12RegisterStateSnapshot());
+                MergeDictionary(extra, modelReceiverServer.GetStep14ReflectiveGroupStateSnapshot());
 
                 SendModelsSnapshot(
                     "load_export_assets_done",
@@ -376,6 +408,119 @@ namespace MRRegisterBridge
             SendModelsSnapshot("step12_icp_refine", ok, message, children, extra);
         }
 
+        private void HandleStep14SpawnMockReflectiveGroup(Dictionary<string, object> root)
+        {
+            var args = ExtractArgsMap(root);
+            string cmdId = ReadString(root, "cmd_id", string.Empty);
+            float ballRadiusMm = ReadFloat(args, "reflective_group_ball_radius_mm", 3f);
+            float edgeMm = ReadFloat(args, "reflective_group_edge_mm", 25f);
+            float moveRadiusMm = ReadFloat(args, "reflective_group_move_radius_mm", 40f);
+            float updateIntervalSec = ReadFloat(args, "reflective_group_update_interval_sec", 0.2f);
+
+            bool ok = modelReceiverServer.ExecuteStep14SpawnMockReflectiveGroupForBridge(
+                cmdId,
+                ballRadiusMm,
+                edgeMm,
+                moveRadiusMm,
+                updateIntervalSec,
+                out string message
+            );
+            var extra = modelReceiverServer.GetStep14ReflectiveGroupStateSnapshot();
+            var children = modelReceiverServer.GetModelChildrenSnapshot();
+            SendModelsSnapshot("step14_spawn_mock_reflective_group", ok, message, children, extra);
+
+            if (_step14ProgressCoroutine != null)
+            {
+                StopCoroutine(_step14ProgressCoroutine);
+                _step14ProgressCoroutine = null;
+            }
+            if (ok)
+            {
+                _step14ProgressCoroutine = StartCoroutine(PushStep14ProgressSnapshots("step14_spawn_mock_reflective_group"));
+            }
+        }
+
+        private void HandleBindHeadReference(Dictionary<string, object> root)
+        {
+            var args = ExtractArgsMap(root);
+            string cmdId = ReadString(root, "cmd_id", string.Empty);
+            string headToolId = ReadString(args, "head_tool_id", ReadString(args, "model_name", string.Empty));
+            bool includeMark = ReadBool(args, "include_mark", true);
+            bool includeSkin = ReadBool(args, "include_skin", true);
+            bool includeBrain = ReadBool(args, "include_brain", true);
+            bool includeMask = ReadBool(args, "include_mask", true);
+
+            var response = modelReceiverServer.ExecuteBindHeadReferenceForBridge(
+                cmdId,
+                headToolId,
+                includeMark,
+                includeSkin,
+                includeBrain,
+                includeMask
+            );
+            bool ok = ReadBool(response, "ok", false);
+            string message = ok
+                ? ReadString(response, "message", "ok")
+                : ReadString(response, "error", ReadString(response, "message", "bind_head_reference_failed"));
+            var children = modelReceiverServer.GetModelChildrenSnapshot();
+            SendModelsSnapshot(CmdBindHeadReference, ok, message, children, response);
+        }
+
+        private void HandleStartHeadTracking(Dictionary<string, object> root)
+        {
+            var args = ExtractArgsMap(root);
+            string cmdId = ReadString(root, "cmd_id", string.Empty);
+            string headToolId = ReadString(args, "head_tool_id", ReadString(args, "model_name", string.Empty));
+            bool includeMark = ReadBool(args, "include_mark", true);
+            bool includeSkin = ReadBool(args, "include_skin", true);
+            bool includeBrain = ReadBool(args, "include_brain", true);
+            bool includeMask = ReadBool(args, "include_mask", true);
+
+            var response = modelReceiverServer.ExecuteStartHeadTrackingForBridge(
+                cmdId,
+                headToolId,
+                includeMark,
+                includeSkin,
+                includeBrain,
+                includeMask
+            );
+            bool ok = ReadBool(response, "ok", false);
+            string message = ok
+                ? ReadString(response, "message", "ok")
+                : ReadString(response, "error", ReadString(response, "message", "start_head_tracking_failed"));
+            var children = modelReceiverServer.GetModelChildrenSnapshot();
+            SendModelsSnapshot(CmdStartHeadTracking, ok, message, children, response);
+        }
+
+        private void HandleStopHeadTracking(Dictionary<string, object> root)
+        {
+            var args = ExtractArgsMap(root);
+            string cmdId = ReadString(root, "cmd_id", string.Empty);
+            string headToolId = ReadString(args, "head_tool_id", ReadString(args, "model_name", string.Empty));
+
+            var response = modelReceiverServer.ExecuteStopHeadTrackingForBridge(
+                cmdId,
+                headToolId
+            );
+            bool ok = ReadBool(response, "ok", false);
+            string message = ok
+                ? ReadString(response, "message", "ok")
+                : ReadString(response, "error", ReadString(response, "message", "stop_head_tracking_failed"));
+            var children = modelReceiverServer.GetModelChildrenSnapshot();
+            SendModelsSnapshot(CmdStopHeadTracking, ok, message, children, response);
+        }
+
+        private void HandleGetHeadTrackingState(Dictionary<string, object> root)
+        {
+            var response = modelReceiverServer.ExecuteGetHeadTrackingStateForBridge();
+            bool ok = ReadBool(response, "ok", false);
+            string message = ok
+                ? ReadString(response, "message", "ok")
+                : ReadString(response, "error", ReadString(response, "message", "get_head_tracking_state_failed"));
+            var children = modelReceiverServer.GetModelChildrenSnapshot();
+            SendModelsSnapshot(CmdGetHeadTrackingState, ok, message, children, response);
+        }
+
         private void ScheduleModelsSnapshotPush(string source)
         {
             if (_snapshotCoroutine != null)
@@ -438,6 +583,35 @@ namespace MRRegisterBridge
             _step11ProgressCoroutine = null;
         }
 
+        private IEnumerator PushStep14ProgressSnapshots(string source)
+        {
+            const int maxTicks = 160; // 约40秒
+            for (int i = 0; i < maxTicks; i++)
+            {
+                yield return new WaitForSecondsRealtime(0.2f);
+                EnsureReferences();
+                if (bridgeClient == null || modelReceiverServer == null || !bridgeClient.IsConnected)
+                {
+                    continue;
+                }
+
+                modelReceiverServer.TickMockReflectiveGroupRuntimeForBridge();
+                var extra = modelReceiverServer.GetStep14ReflectiveGroupStateSnapshot();
+                string status = ReadString(extra, "step14_status", "idle").Trim().ToLowerInvariant();
+                string message = ReadString(extra, "step14_message", "ok");
+                bool isFailed = string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase);
+                bool ok = !isFailed;
+                SendModelsSnapshot(source, ok, message, null, extra);
+                bool isIdle = string.Equals(status, "idle", StringComparison.OrdinalIgnoreCase);
+                if (isFailed || (isIdle && i > 20))
+                {
+                    _step14ProgressCoroutine = null;
+                    yield break;
+                }
+            }
+            _step14ProgressCoroutine = null;
+        }
+
         private void SendModelsSnapshot(string source, bool ok, string message)
         {
             SendModelsSnapshot(source, ok, message, null, null);
@@ -479,6 +653,7 @@ namespace MRRegisterBridge
             {
                 MergeDictionary(args, modelReceiverServer.GetStep11MockStateSnapshot());
                 MergeDictionary(args, modelReceiverServer.GetStep12RegisterStateSnapshot());
+                MergeDictionary(args, modelReceiverServer.GetStep14ReflectiveGroupStateSnapshot());
             }
             MergeDictionary(args, extraArgs);
             string cmdId = "unity_models_" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
@@ -571,6 +746,36 @@ namespace MRRegisterBridge
             }
             catch
             {
+            }
+            return defaultValue;
+        }
+
+        private static bool ReadBool(Dictionary<string, object> map, string key, bool defaultValue = false)
+        {
+            if (map == null || !map.TryGetValue(key, out var value) || value == null)
+            {
+                return defaultValue;
+            }
+
+            if (value is bool b)
+            {
+                return b;
+            }
+            if (value is long l)
+            {
+                return l != 0;
+            }
+            if (value is int i)
+            {
+                return i != 0;
+            }
+            if (value is double d)
+            {
+                return Math.Abs(d) > double.Epsilon;
+            }
+            if (bool.TryParse(value.ToString(), out bool parsed))
+            {
+                return parsed;
             }
             return defaultValue;
         }

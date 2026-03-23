@@ -138,8 +138,8 @@ class ControlCallbackService:
                 self.control_log(f"⚠️ {source} 失败: {response.get('error', 'unknown')}")
             return
 
-        bound = bool(response.get("head_reference_bound", False))
-        enabled = bool(response.get("head_tracking_enabled", False))
+        bound = self._coerce_bool(response.get("head_reference_bound", False), False)
+        enabled = self._coerce_bool(response.get("head_tracking_enabled", False), False)
         self.head_reference_bound = bound
         self.head_tracking_enabled = enabled
         tool = str(
@@ -306,6 +306,7 @@ class ControlCallbackService:
 
         self.model_items = parsed
         self.refresh_models_panel()
+        self._update_step14_runtime_state_from_response(response, "get_model_children", emit_log=False)
         self.control_log(f"📦 已同步子模型列表: {len(parsed)} 个")
         self.refresh_workflow_runtime_summary()
 
@@ -372,6 +373,76 @@ class ControlCallbackService:
             return
         self.latest_icp_ok = bool(response.get("icp_ok", False))
         self.latest_icp_message = str(response.get("message", "unknown"))
+
+    def _coerce_int(self, value, default_value=0):
+        try:
+            return int(value)
+        except Exception:
+            return int(default_value)
+
+    def _coerce_bool(self, value, default_value=False):
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return bool(default_value)
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "y", "on", "ok", "done", "success"):
+            return True
+        if text in ("0", "false", "no", "n", "off", "fail", "failed"):
+            return False
+        return bool(default_value)
+
+    def _update_step14_runtime_state_from_response(self, response, source, emit_log=False):
+        if not isinstance(response, dict):
+            return False
+        has_keys = any(
+            key in response
+            for key in (
+                "step14_status",
+                "step14_message",
+                "step14_group_ok",
+                "step14_ball_count",
+                "step14_motion_tick",
+            )
+        )
+        if not has_keys:
+            return False
+
+        self.step14_status = str(response.get("step14_status", self.step14_status or "idle") or "idle").strip().lower()
+        self.step14_message = str(response.get("step14_message", response.get("message", self.step14_message or "not_ready")) or "not_ready").strip()
+        self.step14_group_ok = self._coerce_bool(response.get("step14_group_ok", self.step14_group_ok), self.step14_group_ok)
+        self.step14_ball_count = self._coerce_int(response.get("step14_ball_count", self.step14_ball_count), self.step14_ball_count)
+        self.step14_motion_tick = self._coerce_int(response.get("step14_motion_tick", self.step14_motion_tick), self.step14_motion_tick)
+
+        if emit_log:
+            self.control_log(
+                f"🪩 {source}: status={self.step14_status}, group_ok={self.step14_group_ok}, "
+                f"balls={self.step14_ball_count}, tick={self.step14_motion_tick}, msg={self.step14_message or 'ok'}"
+            )
+        return True
+
+    def on_step14_spawn_mock_reflective_group_success(self, response=None):
+        if not response:
+            self.control_log("⚠️ step14_spawn_mock_reflective_group 未收到回包")
+            self.step14_status = "failed"
+            self.step14_message = "no_response"
+            self.step14_group_ok = False
+            self.step14_ball_count = 0
+            self.step14_motion_tick = 0
+            self.refresh_workflow_runtime_summary()
+            return
+        if not response.get("ok", False):
+            err = str(response.get("error", "unknown"))
+            self.control_log(f"⚠️ step14_spawn_mock_reflective_group 失败: {err}")
+            self.step14_status = "failed"
+            self.step14_message = err
+            self.step14_group_ok = self._coerce_bool(response.get("step14_group_ok", False), False)
+            self.step14_ball_count = self._coerce_int(response.get("step14_ball_count", 0), 0)
+            self.step14_motion_tick = self._coerce_int(response.get("step14_motion_tick", 0), 0)
+            self.refresh_workflow_runtime_summary()
+            return
+        self._update_step14_runtime_state_from_response(response, "step14_spawn_mock_reflective_group", emit_log=True)
+        self.refresh_workflow_runtime_summary()
 
     def _render_tms_state(self, response, source):
         if not response:
@@ -522,6 +593,12 @@ class ControlCallbackService:
             self.control_log(f"⚠️ 当前服务端缺少ICP/TMS命令: {missing_icp_tms}")
         else:
             self.control_log("✅ 服务端支持步骤14/18所需ICP/TMS命令")
+        step14_tms_cmds = {"step14_spawn_mock_reflective_group", "tms_treat", "get_tms_state"}
+        missing_step14_tms = sorted(step14_tms_cmds.difference(set(cmds)))
+        if missing_step14_tms:
+            self.control_log(f"⚠️ 当前服务端缺少步骤14/18命令: {missing_step14_tms}")
+        else:
+            self.control_log("✅ 服务端支持步骤14反光球组与步骤18阈值治疗命令")
 
     def on_get_error_codes_success(self, response=None):
         if not response or not response.get("ok", False):
@@ -600,5 +677,6 @@ class ControlCallbackService:
             self.mock_mode_var.set(f"Mock模式: {'ON' if mock_on else 'OFF'}")
         if "head_reference_bound" in response or "head_tracking_enabled" in response:
             self._render_head_tracking_state(response, "get_health", emit_log=False)
+        self._update_step14_runtime_state_from_response(response, "get_health", emit_log=False)
         self.refresh_workflow_runtime_summary()
 
